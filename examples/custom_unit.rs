@@ -24,6 +24,10 @@ impl WorkflowUnit for RiskScore {
             .unwrap_or(0);
         let score = (365 - age).max(0) / 10;
         ctx.set("risk_score", score);
+        if ctx.get("account_age_days").is_none() {
+            ctx.warn("account_age_days missing, treating account as new");
+        }
+        ctx.info(format!("risk score {score} (limit {})", self.limit));
         Ok(())
     }
 

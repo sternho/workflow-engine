@@ -1,6 +1,9 @@
 //! A config-driven workflow engine.
 //!
-//! * [`WorkflowUnit`] is the "parent class" every step implements.
+//! * [`workflow_unit`]: [`WorkflowUnit`] is the "parent class" every step implements,
+//!   plus [`Context`], [`Transition`] and the built-in units such as [`Validate`].
+//! * [`request`]: what the HTTP API accepts ([`RunRequest`]).
+//! * [`response`]: what the HTTP API returns ([`RunResult`], [`RunFailure`], ...).
 //! * The graph (which unit can follow which) lives in a YAML config file,
 //!   see [`config::EngineConfig`].
 //! * At runtime each unit decides where to go next by returning a
@@ -9,12 +12,17 @@
 
 pub mod config;
 pub mod engine;
-pub mod registry;
+pub mod request;
+pub mod response;
 pub mod server;
-pub mod unit;
-pub mod units;
+pub mod telemetry;
+pub mod workflow_unit;
 
 pub use config::EngineConfig;
-pub use engine::{Engine, EngineError, RunOutcome, RunResult};
-pub use registry::Registry;
-pub use unit::{Context, Transition, WorkflowUnit};
+pub use engine::{ConfigError, Engine, EngineError, Registry};
+pub use request::RunRequest;
+pub use response::{
+    Edge, EdgeKind, ErrorBody, Health, LogEntry, LogLevel, RunFailure, RunOutcome, RunResult,
+    RunTrace, StepStatus, StepTrace, WorkflowDefinition, WorkflowInfo, WorkflowList,
+};
+pub use workflow_unit::{Context, Transition, Validate, ValidationError, WorkflowUnit};

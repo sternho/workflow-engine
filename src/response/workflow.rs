@@ -1,0 +1,64 @@
+//! Responses of `GET /workflows` and `GET /workflows/{name}`.
+
+use indexmap::IndexMap;
+use serde::Serialize;
+use utoipa::ToSchema;
+
+use crate::config::UnitConfig;
+
+/// Body of `GET /workflows`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WorkflowList {
+    /// Loaded workflows, in config-file order.
+    pub workflows: Vec<WorkflowInfo>,
+}
+
+/// Summary of a loaded workflow, for listing.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WorkflowInfo {
+    pub name: String,
+    pub start: String,
+    pub timeout_ms: u64,
+    pub units: Vec<String>,
+}
+
+/// The full definition of a workflow, as returned by `GET /workflows/{name}`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct WorkflowDefinition {
+    pub name: String,
+    pub start: String,
+    pub max_steps: usize,
+    /// A run is stopped after this many milliseconds.
+    pub timeout_ms: u64,
+    /// Unit ids in the order a breadth-first walk from `start` reaches them
+    /// (branches in the order they are written in the config), followed by
+    /// any units that cannot be reached.
+    pub order: Vec<String>,
+    /// Units that no path from `start` leads to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreachable: Vec<String>,
+    /// Each unit as written in the config (same order): `type`, `params`,
+    /// `routes`, `next`.
+    pub units: IndexMap<String, UnitConfig>,
+    /// Every possible move between units, for drawing the graph.
+    pub edges: Vec<Edge>,
+}
+
+/// One possible move from `from` to `to`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct Edge {
+    pub from: String,
+    pub to: String,
+    /// `route` (the unit returned `goto(label)`) or `next` (it returned `Default`).
+    pub via: EdgeKind,
+    /// The route label; absent for `next` edges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeKind {
+    Route,
+    Next,
+}

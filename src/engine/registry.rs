@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::unit::WorkflowUnit;
+use crate::workflow_unit::WorkflowUnit;
 
 type Factory = dyn Fn(&Value) -> anyhow::Result<Arc<dyn WorkflowUnit>> + Send + Sync;
 
@@ -20,10 +20,10 @@ impl Registry {
         Self::default()
     }
 
-    /// A registry with the units in [`crate::units`] already registered.
+    /// A registry with the units in [`crate::workflow_unit::builtin`] already registered.
     pub fn with_builtins() -> Self {
         let mut r = Self::new();
-        crate::units::register_builtins(&mut r);
+        crate::workflow_unit::builtin::register_builtins(&mut r);
         r
     }
 

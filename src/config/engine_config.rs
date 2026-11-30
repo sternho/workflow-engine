@@ -1,33 +1,40 @@
 //! The workflow definition file.
 //!
 //! ```yaml
+//! default_timeout_ms: 30000    # optional, for workflows with no timeout_ms
 //! workflows:
 //!   order_approval:
 //!     start: validate          # first unit to run
 //!     max_steps: 100           # optional loop guard (default 100)
+//!     timeout_ms: 5000         # optional, kill the run after this long
 //!     units:
 //!       validate:
-//!         type: require_fields # name the unit was registered under
+//!         type: validate       # name the unit was registered under
 //!         params:              # passed to the unit's constructor
-//!           fields: [amount]
+//!           required: [amount]
 //!         routes:              # label returned by the unit -> next unit id
 //!           ok: approve
-//!           missing: reject
+//!           invalid: reject
 //!       approve:
 //!         type: set_values
 //!         params: { values: { status: approved } }
 //!         next: respond        # used when the unit returns Transition::Default
 //! ```
 
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
-use serde::Deserialize;
+use indexmap::IndexMap;
+
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
-    pub workflows: BTreeMap<String, WorkflowConfig>,
+    /// Timeout for workflows that do not set `timeout_ms`.
+    #[serde(default = "default_timeout_ms")]
+    pub default_timeout_ms: u64,
+    pub workflows: IndexMap<String, WorkflowConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,27 +43,39 @@ pub struct WorkflowConfig {
     pub start: String,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
-    pub units: BTreeMap<String, UnitConfig>,
+    /// How long one run may take before it is stopped. Defaults to the
+    /// config's `default_timeout_ms`.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    pub units: IndexMap<String, UnitConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnitConfig {
     /// Registered unit type, see [`crate::Registry`].
     #[serde(rename = "type")]
     pub kind: String,
     #[serde(default = "empty_object")]
+    #[schema(value_type = Object)]
     pub params: Value,
     /// Branch label -> unit id.
-    #[serde(default)]
-    pub routes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub routes: IndexMap<String, String>,
     /// Unit id to go to on [`crate::Transition::Default`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
 }
 
 fn default_max_steps() -> usize {
     100
+}
+
+/// 30 seconds.
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
+fn default_timeout_ms() -> u64 {
+    DEFAULT_TIMEOUT_MS
 }
 
 fn empty_object() -> Value {

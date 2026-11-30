@@ -4,6 +4,77 @@ A workflow engine written in Rust and run as a web service. Each workflow is a
 graph of **units**. The graph is defined in a YAML config file, and each unit
 decides at runtime which branch to take next.
 
+## What it is for
+
+You write the steps of a process as units (Rust types that implement
+`WorkflowUnit`) and wire them together in a config file. A client then runs a
+workflow with one HTTP call and gets back its output and a trace of what
+happened. Changing the order of steps, or which step follows a decision,
+needs only a config change.
+
+- **Dynamic routing:** a unit decides which branch to take (`goto("high")`);
+  the config maps each branch to the next unit.
+- **Ends with or without output:** a unit can return a value, or just end the run.
+- **Trace in every response:** the units that ran, how long each took, the branch
+  each took, and the messages each logged.
+- **Safety limits:** a timeout and a maximum number of steps per workflow.
+- **Inspectable:** an API returns any workflow's full flow as JSON, Swagger UI
+  documents the API, and [workflow-ui](https://github.com/sternho/workflow-ui)
+  draws the flows.
+- **Observable:** OpenTelemetry traces and metrics over OTLP.
+
+## Quick start
+
+Needs Rust 1.89 or newer ([rustup](https://rustup.rs)).
+
+```sh
+git clone https://github.com/sternho/workflow-engine
+cd workflow-engine
+cargo run            # loads config/workflows.yaml, listens on http://localhost:8080
+```
+
+Then, in another terminal:
+
+```sh
+# List the workflows
+curl localhost:8080/workflows
+
+# Run one
+curl -XPOST localhost:8080/run -H 'content-type: application/json' \
+  -d '{"workflow": "order_approval", "request": {"customer_id": "c1", "amount": 2500}}'
+```
+
+Or open <http://localhost:8080/swagger-ui> to try the API in the browser. To
+see the workflows as graphs, run [workflow-ui](https://github.com/sternho/workflow-ui)
+next to it.
+
+`config/workflows.yaml` holds two **sample** workflows, `order_approval` and
+`audit_log`, built only from the built-in units. Replace them with your own
+(see [Writing your own unit](#writing-your-own-unit)). Some tests read the
+samples, so move them rather than delete them if you keep the tests.
+
+For a release build: `cargo build --release`, then run
+`target/release/workflow-engine` from a directory that has `config/workflows.yaml`,
+or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
+
+### Repository layout
+
+| Path                    | What                                                   |
+|-------------------------|--------------------------------------------------------|
+| `src/main.rs`           | Reads settings, registers units, starts the server     |
+| `src/lib.rs`            | Library root: declares the modules below, re-exports the main types |
+| `src/workflow_unit/`    | `WorkflowUnit` (`base.rs`), `Context`, `Transition`    |
+| `src/workflow_unit/builtin/` | Built-in units, one file each (`validate.rs`, `threshold.rs`, ...) |
+| `src/request/`          | Request bodies the API accepts (`RunRequest`)          |
+| `src/response/`         | Response bodies the API returns (`RunResult`, `RunFailure`, `RunTrace`, `WorkflowDefinition`, ...) |
+| `src/config/`           | The YAML config format                                 |
+| `src/engine/`           | `Engine` (`runner.rs`), building workflows from the config, `Registry` (config `type:` names to unit constructors), errors, metrics |
+| `src/server/`           | HTTP handlers, OpenAPI document, CORS, request tracing |
+| `src/telemetry/`        | Logging and OpenTelemetry setup                        |
+| `config/workflows.yaml` | Sample workflows                                       |
+| `examples/custom_unit.rs` | A custom unit, run with `cargo run --example custom_unit` |
+| `tests/`                | Engine, HTTP, timeout and telemetry tests              |
+
 ## Concepts
 
 ### `WorkflowUnit`: the parent "class"
@@ -34,22 +105,27 @@ The unit picks only a **label** (for example `high` or `low`). The **config**
 decides which unit each label leads to. So you can rewire a workflow without
 recompiling, and the same unit type can be reused in different workflows.
 
-`Context` holds the request `input`, a `data` map that units use to pass values
-along, and the `trace` of the units run so far. Units are built once at startup
+`Context` holds the `request` object from the run request, a `data` map that units use to pass values
+along, and the logging methods (`ctx.info(..)`, `ctx.error(..)`, ...; see
+[Logging from a unit](#logging-from-a-unit)). Units are built once at startup
 and shared by all requests, so per-request state belongs in `Context`.
 
 ### Config file
 
 ```yaml
+default_timeout_ms: 30000     # optional, for workflows without timeout_ms
 workflows:
   order_approval:
     start: validate            # first unit
     max_steps: 100             # optional loop guard
+    timeout_ms: 5000           # optional, stop the run after 5 s
     units:
       validate:
-        type: require_fields   # registered unit type
-        params: { fields: [customer_id, amount] }   # constructor params
-        routes: { ok: check_amount, missing: reject }
+        type: validate         # registered unit type
+        params:                # constructor params
+          required: [customer_id, amount]
+          rules: { customer_id: { type: string, min_length: 1 } }
+        routes: { ok: check_amount, invalid: reject }
       check_amount:
         type: threshold
         params: { field: amount, threshold: 1000 }
@@ -66,6 +142,33 @@ The config is checked at startup: unknown unit types, bad params, and a
 the server from starting.
 
 See [`config/workflows.yaml`](config/workflows.yaml) for a full example.
+
+### Timeouts
+
+Every workflow has a timeout: its `timeout_ms`, or the config's
+`default_timeout_ms` (30 s when that is not set either). When a run takes
+longer, the engine stops it and `POST /run` answers **504** with
+`workflow timed out after 5000 ms while running unit \`x\``. The `trace` lists the
+units that finished, plus the unit that was cut short, marked `failed`, with
+its logs so far.
+
+How a slow unit is stopped depends on what it is doing:
+
+| The unit...                                  | What happens                                                    |
+|----------------------------------------------|-----------------------------------------------------------------|
+| awaits (HTTP call, DB query, `sleep`, ...)   | Cancelled at that `.await`.                                     |
+| loops through quick units via `routes`/`next`| The engine checks the deadline before each unit and stops.     |
+| calls `ctx.check_deadline()?` in its loop    | Stops itself; reported as a timeout.                            |
+| blocks or spins without ever awaiting        | The request is still answered on time, but Rust cannot kill the thread: it stays busy until the unit returns. Call `ctx.check_deadline()` in such loops, or move blocking work to `tokio::task::spawn_blocking`. |
+
+`ctx.remaining()` gives the time left, for example to set the timeout of an
+HTTP call the unit makes.
+
+Each run executes in its own task, so a unit that panics fails only its own
+run (500, `unit \`x\` panicked: ...`) and does not take the server down.
+
+`max_steps` is a second guard: it stops a run that goes through too many units
+even if it is fast.
 
 ### Writing your own unit
 
@@ -96,11 +199,46 @@ working example, run `cargo run --example custom_unit`.
 
 | type             | params                          | routes / behaviour                                        |
 |------------------|---------------------------------|-----------------------------------------------------------|
+| `validate`       | `required?: [..]`, `rules?: {field: rule}` | `ok`, `invalid` (sets `data.validation_errors`); see below |
 | `require_fields` | `fields: [..]`                  | `ok`, `missing` (sets `data.missing_fields`)              |
 | `threshold`      | `field`, `threshold`            | `high` (>=), `low`                                         |
 | `set_values`     | `values: {..}`                  | writes into `data`, then follows `next`                   |
 | `respond`        | `body?`, `include_data?`        | outputs `body`, or `data` if there is no `body`            |
 | `end`            |                                 | ends with no output                                       |
+
+#### `validate`
+
+Checks the request before the rest of the workflow uses it. `required` lists
+fields that must be present and not `null`. `rules` maps a field to checks,
+all optional, that run only when the field is present:
+
+| Rule                        | Check                                                        |
+|-----------------------------|--------------------------------------------------------------|
+| `type`                      | `string`, `number`, `integer`, `boolean`, `object` or `array` |
+| `min`, `max`                | Number range, inclusive                                      |
+| `min_length`, `max_length`  | Length of a string (characters) or an array                  |
+| `one_of: [..]`              | The value must equal one of these                            |
+
+```yaml
+validate:
+  type: validate
+  params:
+    required: [customer_id, amount]
+    rules:
+      amount:   { type: number, min: 0 }
+      currency: { one_of: [HKD, USD] }
+  routes: { ok: next_step, invalid: reject }
+```
+
+On failure it takes the `invalid` route and stores every problem in
+`data.validation_errors`, for example
+`[{ "field": "amount", "message": "must be at least 0" }]`.
+
+To add checks of your own, write a unit that holds a `Validate`, calls
+`Validate::errors(ctx)`, pushes its own `ValidationError`s, then calls
+`Validate::record(ctx, &errors)` in `run` and returns `Validate::route(ctx)`
+from `next`. The doc comment on `Validate` in `src/workflow_unit/builtin/validate.rs` has a
+full example.
 
 ## Running
 
@@ -109,24 +247,221 @@ cargo run                                   # reads config/workflows.yaml, liste
 WORKFLOW_CONFIG=my.yaml BIND_ADDR=127.0.0.1:3000 RUST_LOG=debug cargo run
 ```
 
-| Method | Path                     | Body        |
-|--------|--------------------------|-------------|
-| GET    | `/health`                |             |
-| GET    | `/workflows`             |             |
-| POST   | `/workflows/{name}/run`  | JSON input (optional) |
+| Variable             | Default                 | Meaning                                         |
+|----------------------|-------------------------|-------------------------------------------------|
+| `WORKFLOW_CONFIG`    | `config/workflows.yaml` | Workflow config file                            |
+| `BIND_ADDR`          | `0.0.0.0:8080`          | Address to listen on                            |
+| `RUST_LOG`           | `info`                  | Log level                                       |
+| `CORS_ALLOW_ORIGINS` | (none)                  | Comma-separated origins allowed to call the API from a browser, or `*`. Needed when a UI such as [workflow-ui](https://github.com/sternho/workflow-ui) is served from another origin. |
+
+| Method | Path         | Body                                        |
+|--------|--------------|---------------------------------------------|
+| GET    | `/health`    |                                             |
+| GET    | `/workflows` |                                             |
+| GET    | `/workflows/{name}` | (returns the whole flow of one workflow) |
+| POST   | `/run`       | `{ "workflow": "<name>", "request": {..} }` |
+| GET    | `/swagger-ui` | Swagger UI                                 |
+| GET    | `/api-docs/openapi.json` | OpenAPI 3.1 document            |
+
+Open <http://localhost:8080/swagger-ui> to browse the API and try requests.
+The OpenAPI document is generated from the code with
+[utoipa](https://github.com/juhaku/utoipa), so it stays in step with the
+handlers.
+
+The body of `POST /run` has two fields:
+
+| Field      | Required | Meaning                                                        |
+|------------|----------|----------------------------------------------------------------|
+| `workflow` | yes      | Name of the workflow to run, as defined in the config file     |
+| `request`  | no       | The request object for the workflow (any JSON, default `null`). Units read it as `ctx.request`, and `ctx.get("key")` looks up its top-level keys |
+
+A body with no `workflow`, a field of the wrong type, an unknown field, or one
+that is not JSON returns 400 with an `error`.
 
 ```sh
-$ curl -XPOST localhost:8080/workflows/order_approval/run \
-    -H 'content-type: application/json' -d '{"customer_id":"c1","amount":2500}'
-{"workflow":"order_approval","outcome":"output","output":{"status":"pending_review"},
- "trace":["validate","check_amount","manual_review","respond"]}
-
-$ curl -XPOST localhost:8080/workflows/audit_log/run
-{"workflow":"audit_log","outcome":"ended","trace":["mark","done"]}
+$ curl -XPOST localhost:8080/run -H 'content-type: application/json' -d '{
+    "workflow": "order_approval",
+    "request": { "customer_id": "c1", "amount": 2500 }
+  }'
 ```
 
-An unknown workflow returns 404. A failing unit, an unknown route label, or too
-many steps returns 500 with `error` and the `trace` up to the failure.
+```json
+{
+  "workflow": "order_approval",
+  "outcome": "output",
+  "output": { "status": "pending_review" },
+  "trace": {
+    "started_at_unix_ms": 1796028526942,
+    "duration_ms": 0.084,
+    "steps": [
+      { "unit": "validate", "type": "require_fields", "status": "ok",
+        "start_ms": 0.003, "duration_ms": 0.012,
+        "transition": "goto", "route": "ok", "next": "check_amount" },
+      { "unit": "check_amount", "type": "threshold", "status": "ok",
+        "start_ms": 0.019, "duration_ms": 0.021,
+        "transition": "goto", "route": "high", "next": "manual_review",
+        "logs": [ { "level": "info", "message": "amount = 2500, threshold 1000 -> high", "at_ms": 0.035 } ] },
+      { "unit": "manual_review", "type": "set_values", "status": "ok",
+        "start_ms": 0.044, "duration_ms": 0.004, "transition": "default", "next": "respond" },
+      { "unit": "respond", "type": "respond", "status": "ok",
+        "start_ms": 0.051, "duration_ms": 0.006, "transition": "output" }
+    ]
+  }
+}
+```
+
+A workflow that ends without output returns `"outcome": "ended"` and has no
+`output` key.
+
+### Workflow definition
+
+`GET /workflows/{name}` returns the whole flow of one workflow as JSON, which
+is enough to draw it as a graph. An unknown name returns 404.
+
+```json
+{
+  "name": "order_approval",
+  "start": "validate",
+  "max_steps": 100,
+  "order": ["validate", "check_amount", "reject", "manual_review", "approve", "respond"],
+  "units": {
+    "validate": {
+      "type": "require_fields",
+      "params": { "fields": ["customer_id", "amount"] },
+      "routes": { "ok": "check_amount", "missing": "reject" }
+    },
+    "approve": {
+      "type": "set_values",
+      "params": { "values": { "status": "approved" } },
+      "next": "respond"
+    },
+    "respond": { "type": "respond", "params": {} }
+  },
+  "edges": [
+    { "from": "validate", "to": "check_amount", "via": "route", "label": "ok" },
+    { "from": "validate", "to": "reject",       "via": "route", "label": "missing" },
+    { "from": "approve",  "to": "respond",      "via": "next" }
+  ]
+}
+```
+(The example is shortened.)
+
+| Field         | Meaning                                                                  |
+|---------------|--------------------------------------------------------------------------|
+| `units`       | Every unit as written in the config, in config order                     |
+| `edges`       | Every possible move: `via: route` (with its `label`) or `via: next`      |
+| `order`       | Units in breadth-first order from `start`; unreachable units come last   |
+| `unreachable` | Units that no path from `start` leads to (left out when there are none)  |
+
+`GET /workflows` lists the workflows in config order.
+
+### Trace
+
+Every response, whether it succeeded or failed, has a `trace`:
+
+| Field                      | Meaning                                                        |
+|----------------------------|----------------------------------------------------------------|
+| `trace_id`                 | OpenTelemetry trace id of the run (only when trace export is on) |
+| `started_at_unix_ms`       | Wall-clock start of the run                                    |
+| `duration_ms`              | Total run time                                                 |
+| `steps[].unit` / `type`    | Unit id and unit type, in the order they ran                   |
+| `steps[].status`           | `ok` or `failed`                                               |
+| `steps[].start_ms`         | Offset from the start of the run                               |
+| `steps[].duration_ms`      | Time spent in the unit's `run` + `next`                        |
+| `steps[].transition`       | `goto`, `default`, `output` or `end`                           |
+| `steps[].route` / `next`   | Label the unit picked and the unit that ran next               |
+| `steps[].logs`             | Messages the unit wrote (left out when empty)                  |
+| `steps[].error`            | Why the step failed (only on a failed step)                    |
+
+Times are in milliseconds, rounded to the microsecond.
+
+### Logging from a unit
+
+```rust
+ctx.debug("...");
+ctx.info(format!("score {score}"));
+ctx.warn("field missing, using default");
+ctx.error("upstream returned 503, using cached value");
+```
+
+These calls work in both `run` and `next`. Each message is added to that
+unit's `logs` in the response and also written to the server log through
+`tracing`. A message at `error` level does **not** stop the workflow. To fail
+the run, return `Err(..)`: the step gets `"status": "failed"` and an `error`,
+and the logs written before the failure are kept.
+
+### Errors
+
+An unknown `workflow` returns 404. A failing or panicking unit, an unknown route
+label, or too many steps returns 500. A run that hits its timeout returns 504. The body holds `workflow`, `error` and the `trace` up
+to the failure:
+
+```json
+{
+  "workflow": "order_approval",
+  "error": "unit `check_amount` failed: field `amount` is not a number",
+  "trace": { "started_at_unix_ms": 1796028526942, "duration_ms": 0.05, "steps": [
+    { "unit": "validate", "status": "ok", "...": "..." },
+    { "unit": "check_amount", "type": "threshold", "status": "failed",
+      "start_ms": 0.02, "duration_ms": 0.01,
+      "error": "unit `check_amount` failed: field `amount` is not a number" }
+  ] }
+}
+```
+
+## OpenTelemetry
+
+Logs always go to stdout (`RUST_LOG` sets the level, default `info`). Traces
+and metrics are exported over OTLP once an endpoint is set:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run                 # OTLP/HTTP
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 \
+  OTEL_EXPORTER_OTLP_PROTOCOL=grpc cargo run                                 # OTLP/gRPC
+```
+
+| Variable                              | Meaning                                                  |
+|---------------------------------------|----------------------------------------------------------|
+| `OTEL_EXPORTER_OTLP_ENDPOINT`         | Collector URL; turns traces and metrics export on        |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`  | Same, traces only                                        |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Same, metrics only                                       |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`         | `http/protobuf` (default) or `grpc`                      |
+| `OTEL_EXPORTER_OTLP_HEADERS`          | Extra headers, e.g. `authorization=Bearer%20...`         |
+| `OTEL_SERVICE_NAME`                   | Service name, default `workflow-engine`                  |
+| `OTEL_RESOURCE_ATTRIBUTES`            | Extra resource attributes                                |
+| `OTEL_SDK_DISABLED=true`              | Turns export off                                         |
+
+**Traces.** Each run produces this span tree:
+
+```
+POST /run                    http.route, http.response.status_code
+└─ workflow order_approval   workflow.name, workflow.outcome, workflow.steps
+   ├─ unit validate          workflow.unit.id/type/transition/route/next
+   ├─ unit check_amount      (ctx.info/warn/... messages are span events)
+   └─ ...
+```
+
+A failed unit, and the run it belongs to, get status `ERROR` with the error
+message. If the request has a W3C `traceparent` header, the spans join the
+caller's trace. The response's `trace.trace_id` gives the trace id, so you
+can look the run up in your tracing backend.
+
+Messages from `ctx.debug(..)` are only exported when `RUST_LOG` lets debug
+through, for example `RUST_LOG=info,workflow_engine=debug`.
+
+**Metrics.**
+
+| Metric                    | Type      | Attributes                          |
+|---------------------------|-----------|-------------------------------------|
+| `workflow.runs`           | counter   | `workflow`, `result` (`output`, `ended`, `error`, `timeout`) |
+| `workflow.run.duration`   | histogram (ms) | `workflow`, `result`           |
+| `workflow.unit.duration`  | histogram (ms) | `workflow`, `unit`, `status`   |
+
+Runs of unknown workflows are not counted, so callers cannot add unbounded
+`workflow` values.
+
+The server shuts down gracefully on Ctrl-C or SIGTERM and flushes pending
+spans and metrics before it exits.
 
 ## Development
 

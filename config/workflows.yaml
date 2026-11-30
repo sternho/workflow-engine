@@ -5,17 +5,26 @@
 #   next:   unit to run when the unit returns Transition::Default
 # A workflow ends when a unit returns Output (response has `output`) or End
 # (no output), or returns Default with no `next` set.
+#
+# timeout_ms: a run that takes longer is stopped and answered with 504.
+# Workflows without timeout_ms use default_timeout_ms (30000 if not set).
+
+default_timeout_ms: 30000
 
 workflows:
   order_approval:
     start: validate
+    timeout_ms: 5000
     units:
       validate:
-        type: require_fields
-        params: { fields: [customer_id, amount] }
+        type: validate
+        params:
+          required: [customer_id, amount]
+          rules:
+            customer_id: { type: string, min_length: 1 }
         routes:
           ok: check_amount
-          missing: reject
+          invalid: reject
 
       check_amount:
         type: threshold
