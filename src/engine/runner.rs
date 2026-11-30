@@ -83,6 +83,26 @@ impl Engine {
         self.inner.workflows.get(name).map(|wf| wf.definition(name))
     }
 
+    /// Names of the loaded workflows, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.inner.workflows.keys().cloned().collect()
+    }
+
+    pub fn has_workflow(&self, name: &str) -> bool {
+        self.inner.workflows.contains_key(name)
+    }
+
+    /// Whether `name` has the same definition and effective timeout in both engines.
+    pub(crate) fn same_workflow(&self, other: &Engine, name: &str) -> bool {
+        match (
+            self.inner.workflows.get(name),
+            other.inner.workflows.get(name),
+        ) {
+            (Some(a), Some(b)) => a.config == b.config && a.timeout == b.timeout,
+            _ => false,
+        }
+    }
+
     pub fn workflows(&self) -> Vec<WorkflowInfo> {
         self.inner
             .workflows

@@ -222,7 +222,13 @@ async fn serves_openapi_document() {
     let paths: Vec<_> = doc["paths"].as_object().unwrap().keys().cloned().collect();
     assert_eq!(
         paths,
-        ["/health", "/run", "/workflows", "/workflows/{name}"]
+        [
+            "/admin/reload",
+            "/health",
+            "/run",
+            "/workflows",
+            "/workflows/{name}"
+        ]
     );
     assert_eq!(
         doc["paths"]["/run"]["post"]["requestBody"]["content"]["application/json"]["schema"]

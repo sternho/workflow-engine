@@ -1,16 +1,15 @@
 //! The HTTP handlers, one per endpoint.
 
-use std::sync::Arc;
-
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
-    http::StatusCode,
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 
+use super::AppState;
 use crate::{
-    engine::{Engine, EngineError},
+    engine::{EngineError, ReloadError, ReloadReport},
     request::RunRequest,
     response::{ErrorBody, Health, RunFailure, RunResult, WorkflowDefinition, WorkflowList},
 };
@@ -33,9 +32,9 @@ pub(super) async fn health() -> Json<Health> {
     tag = "workflows",
     responses((status = 200, description = "Workflows in config-file order", body = WorkflowList))
 )]
-pub(super) async fn list_workflows(State(engine): State<Arc<Engine>>) -> Json<WorkflowList> {
+pub(super) async fn list_workflows(State(state): State<AppState>) -> Json<WorkflowList> {
     Json(WorkflowList {
-        workflows: engine.workflows(),
+        workflows: state.engine.current().workflows(),
     })
 }
 
@@ -54,10 +53,10 @@ pub(super) async fn list_workflows(State(engine): State<Arc<Engine>>) -> Json<Wo
     )
 )]
 pub(super) async fn get_workflow(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
     Path(name): Path<String>,
 ) -> Response {
-    match engine.workflow(&name) {
+    match state.engine.current().workflow(&name) {
         Some(definition) => Json(definition).into_response(),
         None => error(StatusCode::NOT_FOUND, format!("unknown workflow `{name}`")),
     }
@@ -84,7 +83,7 @@ pub(super) async fn get_workflow(
     )
 )]
 pub(super) async fn run_workflow(
-    State(engine): State<Arc<Engine>>,
+    State(state): State<AppState>,
     body: Result<Json<RunRequest>, JsonRejection>,
 ) -> Response {
     let RunRequest { workflow, request } = match body {
@@ -97,6 +96,8 @@ pub(super) async fn run_workflow(
         }
     };
 
+    // A reload while this runs does not affect it: it keeps this engine.
+    let engine = state.engine.current();
     match engine.run(&workflow, request).await {
         Ok(result) => Json(result).into_response(),
         Err(failure) => {
@@ -109,6 +110,59 @@ pub(super) async fn run_workflow(
             (status, Json(failure)).into_response()
         }
     }
+}
+
+/// Reload the workflow config from its source (YAML file or MongoDB).
+///
+/// The new config is checked first; if it cannot be read or is invalid, the
+/// current config stays in use. Runs already in progress finish on the config
+/// they started with. When the server has an `ADMIN_TOKEN`, send it as
+/// `Authorization: Bearer <token>`.
+#[utoipa::path(
+    post,
+    path = "/admin/reload",
+    tag = "admin",
+    security((), ("admin_token" = [])),
+    responses(
+        (status = 200, description = "Reloaded", body = ReloadReport),
+        (status = 401, description = "Missing or wrong admin token", body = ErrorBody),
+        (status = 422, description = "The new config is invalid; the current one is kept", body = ErrorBody),
+        (status = 501, description = "This server has no config source to reload from", body = ErrorBody),
+        (status = 503, description = "The config source could not be read; the current config is kept", body = ErrorBody),
+    )
+)]
+pub(super) async fn reload(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(expected) = &state.admin_token {
+        let given = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong admin token".into(),
+            );
+        }
+    }
+    match state.engine.reload().await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => {
+            let status = match e {
+                ReloadError::NotSupported => StatusCode::NOT_IMPLEMENTED,
+                ReloadError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+                ReloadError::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            tracing::warn!(error = %e, "config reload failed");
+            error(status, e.to_string())
+        }
+    }
+}
+
+/// Compares without stopping at the first difference, so response timing
+/// does not reveal how much of a guessed token was right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn error(status: StatusCode, message: String) -> Response {

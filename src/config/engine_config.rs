@@ -28,7 +28,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// Timeout for workflows that do not set `timeout_ms`.
@@ -37,7 +37,7 @@ pub struct EngineConfig {
     pub workflows: IndexMap<String, WorkflowConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowConfig {
     pub start: String,
@@ -45,12 +45,12 @@ pub struct WorkflowConfig {
     pub max_steps: usize,
     /// How long one run may take before it is stopped. Defaults to the
     /// config's `default_timeout_ms`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     pub units: IndexMap<String, UnitConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnitConfig {
     /// Registered unit type, see [`crate::Registry`].

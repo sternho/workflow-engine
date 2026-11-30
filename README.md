@@ -67,13 +67,13 @@ or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
 | `src/workflow_unit/builtin/` | Built-in units, one file each (`validate.rs`, `threshold.rs`, ...) |
 | `src/request/`          | Request bodies the API accepts (`RunRequest`)          |
 | `src/response/`         | Response bodies the API returns (`RunResult`, `RunFailure`, `RunTrace`, `WorkflowDefinition`, ...) |
-| `src/config/`           | The YAML config format                                 |
-| `src/engine/`           | `Engine` (`runner.rs`), building workflows from the config, `Registry` (config `type:` names to unit constructors), errors, metrics |
+| `src/config/`           | The config format, and where it is read from: a YAML file or MongoDB (`source.rs`, `mongo.rs`) |
+| `src/engine/`           | `Engine` (`runner.rs`), `LiveEngine` for reloads (`live.rs`), building workflows from the config, `Registry` (config `type:` names to unit constructors), errors, metrics |
 | `src/server/`           | HTTP handlers, OpenAPI document, CORS, request tracing |
 | `src/telemetry/`        | Logging and OpenTelemetry setup                        |
 | `config/workflows.yaml` | Sample workflows                                       |
 | `examples/custom_unit.rs` | A custom unit, run with `cargo run --example custom_unit` |
-| `tests/`                | Engine, HTTP, timeout and telemetry tests              |
+| `tests/`                | Engine, HTTP, timeout, telemetry, reload and MongoDB tests |
 
 ## Concepts
 
@@ -142,6 +142,78 @@ The config is checked at startup: unknown unit types, bad params, and a
 the server from starting.
 
 See [`config/workflows.yaml`](config/workflows.yaml) for a full example.
+
+### Where the config is stored: YAML file or MongoDB
+
+The config can come from a YAML file (the default, handy for development and
+tests) or from MongoDB (for running servers). `WORKFLOW_CONFIG_SOURCE` picks
+one:
+
+```sh
+cargo run                                                    # config/workflows.yaml
+WORKFLOW_CONFIG_SOURCE=mongodb MONGODB_URI=mongodb://localhost:27017 cargo run
+```
+
+In MongoDB, the `workflows` collection holds one document per workflow. `_id`
+is the workflow name and the other fields are the same as in the YAML file:
+
+```json
+{
+  "_id": "order_approval",
+  "start": "validate",
+  "timeout_ms": 5000,
+  "units": {
+    "validate": { "type": "validate", "params": { "required": ["amount"] },
+                  "routes": { "ok": "check_amount", "invalid": "reject" } },
+    "...": {}
+  }
+}
+```
+
+The optional document `{ "_id": "engine", "default_timeout_ms": 30000 }` in the
+`settings` collection replaces the file's `default_timeout_ms`. Workflows are
+listed in name order. As with the file, unknown fields are rejected, so a typo
+stops the load instead of being ignored.
+
+To fill the database, write the workflows as YAML and import them. The
+command checks the file exactly like the server would, so the database never
+holds a config the server would reject:
+
+```sh
+docker run -d -p 27017:27017 mongo:8          # a local MongoDB, if you need one
+
+export MONGODB_URI=mongodb://localhost:27017
+cargo run -- import config/workflows.yaml      # add or update these workflows
+cargo run -- import my.yaml --replace          # ...and delete any not in my.yaml
+```
+
+It prints which workflows were added, updated, unchanged or removed. You can
+also edit the documents directly (mongosh, Compass, your own tools); the server
+checks them when it loads them.
+
+### Reloading the config
+
+`POST /admin/reload` reads the config source again (file or MongoDB) and
+switches to it, without restarting:
+
+```sh
+curl -XPOST localhost:8080/admin/reload -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+```json
+{ "source": "mongodb workflow_engine.workflows",
+  "workflows": ["audit_log", "hello", "order_approval"],
+  "added": ["hello"], "removed": [], "changed": ["order_approval"] }
+```
+
+- The new config gets the same checks as at startup. If it cannot be read
+  (**503**) or is invalid (**422**), the server keeps the config it has and
+  the response says why.
+- Runs already in progress finish on the config they started with.
+- If `ADMIN_TOKEN` is set, the call needs `Authorization: Bearer <token>`
+  (**401** otherwise). Without it anyone who can reach the server can reload,
+  and the server logs a warning at startup.
+- With several servers, call it on each one.
 
 ### Timeouts
 
@@ -245,11 +317,17 @@ full example.
 ```sh
 cargo run                                   # reads config/workflows.yaml, listens on 0.0.0.0:8080
 WORKFLOW_CONFIG=my.yaml BIND_ADDR=127.0.0.1:3000 RUST_LOG=debug cargo run
+cargo run -- import <file.yaml> [--replace] # write a YAML config to MongoDB
+cargo run -- --help
 ```
 
 | Variable             | Default                 | Meaning                                         |
 |----------------------|-------------------------|-------------------------------------------------|
-| `WORKFLOW_CONFIG`    | `config/workflows.yaml` | Workflow config file                            |
+| `WORKFLOW_CONFIG_SOURCE` | `file`              | Where the config is read from: `file` or `mongodb` |
+| `WORKFLOW_CONFIG`    | `config/workflows.yaml` | Workflow config file, with `file`               |
+| `MONGODB_URI`        | (none)                  | MongoDB connection string, with `mongodb` and for `import`. If it does not set `serverSelectionTimeoutMS`, the server gives up after 5 s when MongoDB is unreachable. |
+| `MONGODB_DATABASE`   | `workflow_engine`       | Database holding the `workflows` and `settings` collections |
+| `ADMIN_TOKEN`        | (none)                  | Bearer token required by `POST /admin/reload`   |
 | `BIND_ADDR`          | `0.0.0.0:8080`          | Address to listen on                            |
 | `RUST_LOG`           | `info`                  | Log level                                       |
 | `CORS_ALLOW_ORIGINS` | (none)                  | Comma-separated origins allowed to call the API from a browser, or `*`. Needed when a UI such as [workflow-ui](https://github.com/sternho/workflow-ui) is served from another origin. |
@@ -260,6 +338,7 @@ WORKFLOW_CONFIG=my.yaml BIND_ADDR=127.0.0.1:3000 RUST_LOG=debug cargo run
 | GET    | `/workflows` |                                             |
 | GET    | `/workflows/{name}` | (returns the whole flow of one workflow) |
 | POST   | `/run`       | `{ "workflow": "<name>", "request": {..} }` |
+| POST   | `/admin/reload` | Reload the config (see [Reloading the config](#reloading-the-config)) |
 | GET    | `/swagger-ui` | Swagger UI                                 |
 | GET    | `/api-docs/openapi.json` | OpenAPI 3.1 document            |
 
@@ -470,3 +549,13 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
+
+The MongoDB tests (`tests/mongo.rs`) are skipped unless `MONGODB_TEST_URI` is
+set. Each one uses its own database and drops it afterwards:
+
+```sh
+docker run -d -p 27017:27017 mongo:8
+MONGODB_TEST_URI=mongodb://localhost:27017 cargo test
+```
+
+CI runs them against a MongoDB service container.
