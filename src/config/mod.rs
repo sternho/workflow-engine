@@ -10,9 +10,9 @@ mod engine_config;
 mod mongo;
 mod source;
 
-pub use engine_config::{EngineConfig, UnitConfig, WorkflowConfig, DEFAULT_TIMEOUT_MS};
+pub use engine_config::{EngineConfig, Position, UnitConfig, WorkflowConfig, DEFAULT_TIMEOUT_MS};
 pub use mongo::{
-    ImportMode, ImportReport, MongoConfigStore, DEFAULT_MONGODB_DATABASE, SETTINGS_COLLECTION,
-    SETTINGS_ID, WORKFLOWS_COLLECTION,
+    ImportMode, ImportReport, MongoConfigStore, SaveError, DEFAULT_MONGODB_DATABASE,
+    SETTINGS_COLLECTION, SETTINGS_ID, WORKFLOWS_COLLECTION,
 };
 pub use source::{ConfigSource, LoadError, DEFAULT_CONFIG_PATH};

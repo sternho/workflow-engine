@@ -9,8 +9,29 @@ use crate::config::UnitConfig;
 /// Body of `GET /workflows`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct WorkflowList {
-    /// Loaded workflows, in config-file order.
+    /// Loaded workflows, in config order.
     pub workflows: Vec<WorkflowInfo>,
+    /// Whether workflows can be created, changed and deleted through the API
+    /// (only when the config is in MongoDB).
+    pub editable: bool,
+    /// Where the config comes from, e.g. `mongodb workflow_engine.workflows`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Body of `GET /unit-types`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnitTypeList {
+    pub unit_types: Vec<crate::engine::UnitTypeInfo>,
+}
+
+/// Body of `PUT /workflows/{name}?dry_run=true`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckResult {
+    /// Always true: an invalid workflow gets a 422 instead.
+    pub valid: bool,
+    /// The workflow as it would be loaded.
+    pub definition: WorkflowDefinition,
 }
 
 /// Summary of a loaded workflow, for listing.

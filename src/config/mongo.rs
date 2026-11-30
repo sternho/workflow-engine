@@ -20,7 +20,8 @@
 //! settings, currently `default_timeout_ms`.
 //!
 //! Workflows are loaded in `_id` order. Unknown fields are rejected, as in the
-//! YAML file, so typos are caught.
+//! YAML file, so typos are caught. The store also keeps `_version` (bumped on
+//! every write, for optimistic locking) and `_updated_at`.
 
 use futures_util::TryStreamExt as _;
 use indexmap::IndexMap;
@@ -38,12 +39,29 @@ pub const WORKFLOWS_COLLECTION: &str = "workflows";
 pub const SETTINGS_COLLECTION: &str = "settings";
 pub const SETTINGS_ID: &str = "engine";
 
+/// Bookkeeping fields the store keeps next to a workflow's own fields.
+const VERSION_FIELD: &str = "_version";
+const UPDATED_AT_FIELD: &str = "_updated_at";
+
 const DEFAULT_SERVER_SELECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Reads and writes workflow configs in one MongoDB database.
 #[derive(Clone)]
 pub struct MongoConfigStore {
     db: Database,
+}
+
+/// Why a write was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum SaveError {
+    /// Someone else changed or deleted the workflow since it was read, or it
+    /// already exists when creating one.
+    #[error("{0}")]
+    Conflict(String),
+    #[error("cannot write to MongoDB: {0}")]
+    Unavailable(#[from] mongodb::error::Error),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 /// How [`MongoConfigStore::import`] treats workflows already in the database.
@@ -105,6 +123,87 @@ impl MongoConfigStore {
     }
 
     pub async fn load(&self) -> Result<EngineConfig, LoadError> {
+        Ok(self.load_with_versions().await?.0)
+    }
+
+    /// One workflow and its version, or `None` if there is no such workflow.
+    pub async fn load_workflow(
+        &self,
+        name: &str,
+    ) -> Result<Option<(WorkflowConfig, i64)>, LoadError> {
+        let doc = self
+            .workflows()
+            .find_one(doc! { "_id": name })
+            .await
+            .map_err(|e| LoadError::Unavailable(anyhow::anyhow!("cannot read MongoDB: {e}")))?;
+        doc.map(|d| read_workflow(d).map(|(_, cfg, version)| (cfg, version)))
+            .transpose()
+    }
+
+    /// Creates (`expected_version: None`) or replaces (`Some(version as read)`)
+    /// one workflow and returns its new version. Fails with
+    /// [`SaveError::Conflict`] if the stored version differs, so two editors
+    /// cannot silently overwrite each other.
+    pub async fn save_workflow(
+        &self,
+        name: &str,
+        config: &WorkflowConfig,
+        expected_version: Option<i64>,
+    ) -> Result<i64, SaveError> {
+        let mut doc = doc! { "_id": name };
+        doc.extend(bson::to_document(config).map_err(|e| SaveError::Invalid(e.to_string()))?);
+        let version = expected_version.unwrap_or(0) + 1;
+        doc.insert(VERSION_FIELD, version);
+        doc.insert(UPDATED_AT_FIELD, bson::DateTime::now());
+
+        match expected_version {
+            None => match self.workflows().insert_one(doc).await {
+                Ok(_) => Ok(version),
+                Err(e) if is_duplicate_key(&e) => Err(SaveError::Conflict(format!(
+                    "workflow `{name}` already exists"
+                ))),
+                Err(e) => Err(e.into()),
+            },
+            Some(expected) => {
+                let result = self
+                    .workflows()
+                    .replace_one(version_filter(name, expected), doc)
+                    .await?;
+                if result.matched_count == 1 {
+                    Ok(version)
+                } else {
+                    Err(SaveError::Conflict(format!(
+                        "workflow `{name}` was changed or deleted by someone else since \
+                         version {expected}; reload it and apply your changes again"
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Deletes one workflow if it is still at `expected_version`.
+    pub async fn delete_workflow(
+        &self,
+        name: &str,
+        expected_version: i64,
+    ) -> Result<(), SaveError> {
+        let result = self
+            .workflows()
+            .delete_one(version_filter(name, expected_version))
+            .await?;
+        if result.deleted_count == 1 {
+            Ok(())
+        } else {
+            Err(SaveError::Conflict(format!(
+                "workflow `{name}` was changed or deleted by someone else since version \
+                 {expected_version}"
+            )))
+        }
+    }
+
+    async fn load_with_versions(
+        &self,
+    ) -> Result<(EngineConfig, std::collections::HashMap<String, i64>), LoadError> {
         let unavailable = |e: mongodb::error::Error| {
             LoadError::Unavailable(anyhow::anyhow!("cannot read workflows from MongoDB: {e}"))
         };
@@ -130,14 +229,19 @@ impl MongoConfigStore {
             .map_err(unavailable)?;
 
         let mut workflows = IndexMap::new();
+        let mut versions = std::collections::HashMap::new();
         for doc in docs {
-            let (name, config) = read_workflow(doc)?;
+            let (name, config, version) = read_workflow(doc)?;
+            versions.insert(name.clone(), version);
             workflows.insert(name, config);
         }
-        Ok(EngineConfig {
-            default_timeout_ms,
-            workflows,
-        })
+        Ok((
+            EngineConfig {
+                default_timeout_ms,
+                workflows,
+            },
+            versions,
+        ))
     }
 
     /// Writes `config` to the database. Check it with [`crate::Engine::new`]
@@ -147,7 +251,10 @@ impl MongoConfigStore {
         config: &EngineConfig,
         mode: ImportMode,
     ) -> anyhow::Result<ImportReport> {
-        let existing = self.load().await.map_err(|e| anyhow::anyhow!(e))?;
+        let (existing, versions) = self
+            .load_with_versions()
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
         let mut report = ImportReport::default();
 
         for (name, workflow) in &config.workflows {
@@ -161,6 +268,8 @@ impl MongoConfigStore {
             }
             let mut doc = doc! { "_id": name };
             doc.extend(bson::to_document(workflow)?);
+            doc.insert(VERSION_FIELD, versions.get(name).copied().unwrap_or(0) + 1);
+            doc.insert(UPDATED_AT_FIELD, bson::DateTime::now());
             self.workflows()
                 .replace_one(doc! { "_id": name }, doc)
                 .upsert(true)
@@ -191,7 +300,24 @@ impl MongoConfigStore {
     }
 }
 
-fn read_workflow(mut doc: Document) -> Result<(String, WorkflowConfig), LoadError> {
+/// Matches the workflow only at this version. Documents written before
+/// versions existed (or by hand without one) count as version 0.
+fn version_filter(name: &str, version: i64) -> Document {
+    if version == 0 {
+        doc! { "_id": name, VERSION_FIELD: { "$in": [0_i64, bson::Bson::Null] } }
+    } else {
+        doc! { "_id": name, VERSION_FIELD: version }
+    }
+}
+
+fn is_duplicate_key(e: &mongodb::error::Error) -> bool {
+    matches!(
+        e.kind.as_ref(),
+        mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(w)) if w.code == 11000
+    )
+}
+
+fn read_workflow(mut doc: Document) -> Result<(String, WorkflowConfig, i64), LoadError> {
     let name = match doc.remove("_id") {
         Some(bson::Bson::String(name)) => name,
         other => {
@@ -200,12 +326,24 @@ fn read_workflow(mut doc: Document) -> Result<(String, WorkflowConfig), LoadErro
             )))
         }
     };
+    let version = match doc.remove(VERSION_FIELD) {
+        None | Some(bson::Bson::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_i32().map(i64::from))
+            .ok_or_else(|| {
+                LoadError::Invalid(anyhow::anyhow!(
+                    "workflow `{name}` in MongoDB has a non-integer {VERSION_FIELD}"
+                ))
+            })?,
+    };
+    doc.remove(UPDATED_AT_FIELD);
     let config = bson::from_document(doc).map_err(|e| {
         LoadError::Invalid(anyhow::anyhow!(
             "workflow `{name}` in MongoDB is invalid: {e}"
         ))
     })?;
-    Ok((name, config))
+    Ok((name, config, version))
 }
 
 fn read_settings(mut doc: Document) -> Result<u64, LoadError> {

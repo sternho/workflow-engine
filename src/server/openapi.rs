@@ -8,12 +8,14 @@ use utoipa::{
 
 use super::handlers;
 use crate::{
-    config::UnitConfig,
-    engine::ReloadReport,
+    config::{Position, UnitConfig, WorkflowConfig},
+    engine::{ReloadReport, SaveReport, StoredWorkflow, UnitTypeInfo},
     request::RunRequest,
+    request::SaveWorkflowRequest,
     response::{
-        Edge, EdgeKind, ErrorBody, Health, LogEntry, LogLevel, RunFailure, RunOutcome, RunResult,
-        RunTrace, StepStatus, StepTrace, WorkflowDefinition, WorkflowInfo, WorkflowList,
+        CheckResult, Edge, EdgeKind, ErrorBody, Health, LogEntry, LogLevel, RunFailure, RunOutcome,
+        RunResult, RunTrace, StepStatus, StepTrace, UnitTypeList, WorkflowDefinition, WorkflowInfo,
+        WorkflowList,
     },
 };
 
@@ -34,17 +36,23 @@ pub const SWAGGER_UI_PATH: &str = "/swagger-ui";
         handlers::list_workflows,
         handlers::get_workflow,
         handlers::run_workflow,
-        handlers::reload
+        handlers::reload,
+        handlers::list_unit_types,
+        handlers::get_workflow_config,
+        handlers::save_workflow,
+        handlers::delete_workflow
     ),
     components(schemas(
         RunRequest, RunResult, RunFailure, RunOutcome, RunTrace, StepTrace, StepStatus,
         LogEntry, LogLevel, WorkflowList, WorkflowInfo, WorkflowDefinition, UnitConfig, Edge,
-        EdgeKind, ErrorBody, Health, ReloadReport,
+        EdgeKind, ErrorBody, Health, ReloadReport, UnitTypeList, UnitTypeInfo, StoredWorkflow,
+        SaveReport, SaveWorkflowRequest, CheckResult, WorkflowConfig, Position,
     )),
     modifiers(&AdminToken),
     tags(
         (name = "workflows", description = "Inspect and run workflows"),
         (name = "service", description = "Service status"),
+        (name = "editing", description = "Create, change and delete workflows (MongoDB config only)"),
         (name = "admin", description = "Operate the server"),
     )
 )]

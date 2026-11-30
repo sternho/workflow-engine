@@ -226,8 +226,10 @@ async fn serves_openapi_document() {
             "/admin/reload",
             "/health",
             "/run",
+            "/unit-types",
             "/workflows",
-            "/workflows/{name}"
+            "/workflows/{name}",
+            "/workflows/{name}/config"
         ]
     );
     assert_eq!(

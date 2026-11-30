@@ -19,8 +19,11 @@ mod workflow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use error::{ConfigError, EngineError};
-pub use live::{LiveEngine, ReloadError, ReloadReport};
-pub use registry::Registry;
+pub use live::{
+    validate_workflow_name, EditError, LiveEngine, ReloadError, ReloadReport, SaveReport,
+    StoredWorkflow,
+};
+pub use registry::{Registry, UnitDoc, UnitTypeInfo};
 pub use runner::Engine;
 
 pub(crate) fn millis(d: Duration) -> f64 {

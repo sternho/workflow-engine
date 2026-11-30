@@ -20,4 +20,6 @@ pub use common::{ErrorBody, Health};
 pub use run_failure::RunFailure;
 pub use run_result::{RunOutcome, RunResult};
 pub use trace::{LogEntry, LogLevel, RunTrace, StepStatus, StepTrace};
-pub use workflow::{Edge, EdgeKind, WorkflowDefinition, WorkflowInfo, WorkflowList};
+pub use workflow::{
+    CheckResult, Edge, EdgeKind, UnitTypeList, WorkflowDefinition, WorkflowInfo, WorkflowList,
+};

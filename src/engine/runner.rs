@@ -17,10 +17,10 @@ use super::{
     metrics::Metrics,
     millis, unix_ms,
     workflow::{build_workflow, Node, Workflow},
-    ConfigError, EngineError, Registry,
+    ConfigError, EngineError, Registry, UnitTypeInfo,
 };
 use crate::{
-    config::EngineConfig,
+    config::{EngineConfig, WorkflowConfig},
     response::{
         RunFailure, RunOutcome, RunResult, RunTrace, StepStatus, StepTrace, WorkflowDefinition,
         WorkflowInfo,
@@ -37,6 +37,8 @@ pub struct Engine {
 struct Inner {
     workflows: IndexMap<String, Workflow>,
     metrics: Metrics,
+    unit_types: Vec<UnitTypeInfo>,
+    default_timeout_ms: u64,
 }
 
 /// What the run's task has done so far. Shared with [`Engine::run`] so a run
@@ -74,6 +76,8 @@ impl Engine {
             inner: Arc::new(Inner {
                 workflows,
                 metrics: Metrics::new(),
+                unit_types: registry.unit_types(),
+                default_timeout_ms: config.default_timeout_ms,
             }),
         })
     }
@@ -81,6 +85,21 @@ impl Engine {
     /// The full definition of one workflow, or `None` if there is no such workflow.
     pub fn workflow(&self, name: &str) -> Option<WorkflowDefinition> {
         self.inner.workflows.get(name).map(|wf| wf.definition(name))
+    }
+
+    /// Timeout of workflows that do not set their own.
+    pub fn default_timeout_ms(&self) -> u64 {
+        self.inner.default_timeout_ms
+    }
+
+    /// The unit types the config may use.
+    pub fn unit_types(&self) -> &[UnitTypeInfo] {
+        &self.inner.unit_types
+    }
+
+    /// One workflow's config as loaded (`layout` included).
+    pub fn workflow_config(&self, name: &str) -> Option<&WorkflowConfig> {
+        self.inner.workflows.get(name).map(|w| &w.config)
     }
 
     /// Names of the loaded workflows, in order.
