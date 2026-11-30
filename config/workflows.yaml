@@ -1,0 +1,55 @@
+# Each workflow is a graph of units.
+#   type:   the name a unit was registered under (see src/units, src/main.rs)
+#   params: passed to the unit's constructor
+#   routes: label the unit returns from `next()` -> id of the unit to run next
+#   next:   unit to run when the unit returns Transition::Default
+# A workflow ends when a unit returns Output (response has `output`) or End
+# (no output), or returns Default with no `next` set.
+
+workflows:
+  order_approval:
+    start: validate
+    units:
+      validate:
+        type: require_fields
+        params: { fields: [customer_id, amount] }
+        routes:
+          ok: check_amount
+          missing: reject
+
+      check_amount:
+        type: threshold
+        params: { field: amount, threshold: 1000 }
+        routes:
+          high: manual_review
+          low: approve
+
+      manual_review:
+        type: set_values
+        params: { values: { status: pending_review } }
+        next: respond
+
+      approve:
+        type: set_values
+        params: { values: { status: approved } }
+        next: respond
+
+      reject:
+        type: respond
+        params:
+          body: { status: rejected }
+          include_data: true
+
+      respond:
+        type: respond
+
+  # Runs and returns no output.
+  audit_log:
+    start: mark
+    units:
+      mark:
+        type: set_values
+        params: { values: { logged: true } }
+        next: done
+      done:
+        type: end
