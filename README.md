@@ -73,7 +73,7 @@ or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
 | `src/telemetry/`        | Logging and OpenTelemetry setup                        |
 | `config/workflows.yaml` | Sample workflows                                       |
 | `examples/custom_unit.rs` | A custom unit, run with `cargo run --example custom_unit` |
-| `tests/`                | Engine, HTTP, timeout, telemetry, reload and MongoDB tests |
+| `tests/`                | Engine, HTTP, timeout, telemetry, reload, editing and MongoDB tests |
 
 ## Concepts
 
@@ -215,6 +215,47 @@ curl -XPOST localhost:8080/admin/reload -H "authorization: Bearer $ADMIN_TOKEN"
   and the server logs a warning at startup.
 - With several servers, call it on each one.
 
+### Editing workflows through the API
+
+With the config in MongoDB, workflows can be created, changed and deleted
+over HTTP. [workflow-ui](https://github.com/sternho/workflow-ui) uses this for
+its drag-and-drop editor.
+
+```sh
+# The palette: unit types with description, route labels and example params
+curl localhost:8080/unit-types
+
+# Read a workflow to change it: its config plus a version
+curl localhost:8080/workflows/order_approval/config
+# {"name":"order_approval","version":3,"config":{"start":"validate", ...}}
+
+# Check a draft without saving (no token needed)
+curl -XPUT 'localhost:8080/workflows/order_approval?dry_run=true' \
+  -H 'content-type: application/json' -d '{"config": {...}}'
+
+# Save it, with the version it was read at
+curl -XPUT localhost:8080/workflows/order_approval -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"config": {...}, "version": 3}'
+
+# Create one (no version), delete one
+curl -XPUT localhost:8080/workflows/refund -H "authorization: Bearer $ADMIN_TOKEN" \
+  -H 'content-type: application/json' -d '{"config": {...}}'
+curl -XDELETE 'localhost:8080/workflows/refund?version=1' -H "authorization: Bearer $ADMIN_TOKEN"
+```
+
+- A save gets the same checks as at startup; an invalid workflow is refused
+  with **422** and the reason, and nothing is stored.
+- The server that saved switches to the new config at once; other servers on
+  `POST /admin/reload`.
+- `version` prevents lost updates: if someone saved the workflow since it was
+  read, the save is refused with **409** instead of overwriting their change.
+  Creating a workflow that exists is also a 409.
+- `config` may carry `layout`, the unit positions in the editor. The engine
+  ignores it, stores it, and returns it from `GET /workflows/{name}`.
+- With the YAML file source these endpoints answer **501**; `dry_run` checks and
+  `GET .../config` still work.
+- Saving and deleting need `ADMIN_TOKEN` when it is set.
+
 ### Timeouts
 
 Every workflow has a timeout: its `timeout_ms`, or the config's
@@ -327,7 +368,7 @@ cargo run -- --help
 | `WORKFLOW_CONFIG`    | `config/workflows.yaml` | Workflow config file, with `file`               |
 | `MONGODB_URI`        | (none)                  | MongoDB connection string, with `mongodb` and for `import`. If it does not set `serverSelectionTimeoutMS`, the server gives up after 5 s when MongoDB is unreachable. |
 | `MONGODB_DATABASE`   | `workflow_engine`       | Database holding the `workflows` and `settings` collections |
-| `ADMIN_TOKEN`        | (none)                  | Bearer token required by `POST /admin/reload`   |
+| `ADMIN_TOKEN`        | (none)                  | Bearer token required to reload, save and delete workflows |
 | `BIND_ADDR`          | `0.0.0.0:8080`          | Address to listen on                            |
 | `RUST_LOG`           | `info`                  | Log level                                       |
 | `CORS_ALLOW_ORIGINS` | (none)                  | Comma-separated origins allowed to call the API from a browser, or `*`. Needed when a UI such as [workflow-ui](https://github.com/sternho/workflow-ui) is served from another origin. |
@@ -338,6 +379,10 @@ cargo run -- --help
 | GET    | `/workflows` |                                             |
 | GET    | `/workflows/{name}` | (returns the whole flow of one workflow) |
 | POST   | `/run`       | `{ "workflow": "<name>", "request": {..} }` |
+| GET    | `/unit-types` | Unit types, for an editor's palette        |
+| GET    | `/workflows/{name}/config` | Stored config and version, to edit |
+| PUT    | `/workflows/{name}` | Create or change a workflow (`?dry_run=true` only checks) |
+| DELETE | `/workflows/{name}?version=` | Delete a workflow              |
 | POST   | `/admin/reload` | Reload the config (see [Reloading the config](#reloading-the-config)) |
 | GET    | `/swagger-ui` | Swagger UI                                 |
 | GET    | `/api-docs/openapi.json` | OpenAPI 3.1 document            |
