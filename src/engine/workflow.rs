@@ -75,6 +75,7 @@ impl Workflow {
             unreachable,
             units: units.clone(),
             edges,
+            layout: self.config.layout.clone(),
         }
     }
 }

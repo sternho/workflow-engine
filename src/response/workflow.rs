@@ -63,6 +63,9 @@ pub struct WorkflowDefinition {
     pub units: IndexMap<String, UnitConfig>,
     /// Every possible move between units, for drawing the graph.
     pub edges: Vec<Edge>,
+    /// Unit positions saved by the workflow editor, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<IndexMap<String, crate::config::Position>>,
 }
 
 /// One possible move from `from` to `to`.

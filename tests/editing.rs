@@ -293,6 +293,9 @@ async fn create_change_and_delete_a_workflow() {
         json!({ "a": { "x": 10.0, "y": 20.0 }, "b": { "x": 10.0, "y": 140.0 } })
     );
     assert_eq!(stored["config"]["units"]["a"]["next"], "b");
+    // The viewer's definition carries the layout too.
+    let (_, def) = send(&app, "GET", "/workflows/hello", None, None).await;
+    assert_eq!(def["layout"]["b"], json!({ "x": 10.0, "y": 140.0 }));
 
     // Change.
     let (status, body) = send(
