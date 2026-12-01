@@ -9,6 +9,7 @@ use utoipa::ToSchema;
 use super::{ConfigError, Engine, Registry};
 use crate::{
     config::{ConfigSource, EngineConfig, LoadError, SaveError, WorkflowConfig},
+    kafka::TriggerManager,
     response::WorkflowDefinition,
 };
 
@@ -21,6 +22,8 @@ use crate::{
 pub struct LiveEngine {
     current: Arc<RwLock<Engine>>,
     reloader: Option<Arc<Reloader>>,
+    /// Kafka consumers, kept in line with the config on every reload.
+    triggers: Arc<std::sync::OnceLock<Arc<TriggerManager>>>,
 }
 
 struct Reloader {
@@ -140,6 +143,7 @@ impl From<Engine> for LiveEngine {
         Self {
             current: Arc::new(RwLock::new(engine)),
             reloader: None,
+            triggers: Default::default(),
         }
     }
 }
@@ -164,7 +168,29 @@ impl LiveEngine {
                 registry,
                 lock: tokio::sync::Mutex::new(()),
             })),
+            triggers: Default::default(),
         })
+    }
+
+    /// Starts a Kafka consumer for each workflow that begins with a
+    /// `kafka_trigger`; from now on reloads and saves start and stop them.
+    /// Call once.
+    pub async fn start_triggers(&self, manager: Arc<TriggerManager>) {
+        let manager = self.triggers.get_or_init(|| manager).clone();
+        match &self.reloader {
+            Some(r) => {
+                let _one_at_a_time = r.lock.lock().await;
+                manager.sync(self).await;
+            }
+            None => manager.sync(self).await,
+        }
+    }
+
+    /// Stops the Kafka consumers, letting runs in progress finish.
+    pub async fn stop_triggers(&self) {
+        if let Some(m) = self.triggers.get() {
+            m.shutdown().await;
+        }
     }
 
     /// The engine to use for one request.
@@ -217,6 +243,9 @@ impl LiveEngine {
         };
 
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = new;
+        if let Some(m) = self.triggers.get() {
+            m.sync(self).await;
+        }
         tracing::info!(
             source = %report.source,
             workflows = report.workflows.len(),

@@ -27,6 +27,34 @@ pub enum ConfigError {
         field: String,
         target: String,
     },
+    #[error("workflow `{workflow}`: start unit `{start}` has type `{kind}`, which is not a start unit; start with a start unit such as http_trigger or kafka_trigger")]
+    StartNotTrigger {
+        workflow: String,
+        start: String,
+        kind: String,
+    },
+    #[error("workflow `{workflow}`, unit `{unit}`: a workflow has one start unit (`{start}`); `{unit}` (type `{kind}`) is another")]
+    ExtraStartUnit {
+        workflow: String,
+        unit: String,
+        kind: String,
+        start: String,
+    },
+    #[error("workflow `{workflow}`, unit `{unit}`: {field} points to start unit `{target}`; nothing may lead back to the start")]
+    TargetIsStart {
+        workflow: String,
+        unit: String,
+        field: String,
+        target: String,
+    },
+    #[error(
+        "workflow `{workflow}`, unit `{unit}`: end unit (type `{kind}`) cannot have routes or next"
+    )]
+    EndHasTargets {
+        workflow: String,
+        unit: String,
+        kind: String,
+    },
     #[error("workflow `{workflow}`: max_steps must be at least 1")]
     ZeroMaxSteps { workflow: String },
     #[error("workflow `{workflow}`: timeout_ms must be at least 1")]

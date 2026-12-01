@@ -21,5 +21,6 @@ pub use run_failure::RunFailure;
 pub use run_result::{RunOutcome, RunResult};
 pub use trace::{LogEntry, LogLevel, RunTrace, StepStatus, StepTrace};
 pub use workflow::{
-    CheckResult, Edge, EdgeKind, UnitTypeList, WorkflowDefinition, WorkflowInfo, WorkflowList,
+    CheckResult, Edge, EdgeKind, TriggerInfo, UnitTypeList, WorkflowDefinition, WorkflowInfo,
+    WorkflowList,
 };

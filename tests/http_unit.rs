@@ -1,5 +1,7 @@
 //! The `http_request` unit against a real local HTTP server.
 
+mod common;
+
 use std::{
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -118,7 +120,7 @@ fn engine_for(params: Value, policy: HttpPolicy, timeout_ms: u64) -> Result<Engi
             }
         } }
     });
-    let cfg: EngineConfig = serde_json::from_value(cfg).unwrap();
+    let cfg: EngineConfig = common::triggered(serde_json::from_value(cfg).unwrap());
     Engine::new(&cfg, &registry(policy)).map_err(|e| e.to_string())
 }
 
@@ -155,8 +157,8 @@ async fn posts_templated_json_and_routes_ok() {
         json!({ "id": "A1", "amount": 12.5, "note": "order A1" })
     );
 
-    assert_eq!(r.trace.units(), ["call", "done"]);
-    let step = &r.trace.steps[0];
+    assert_eq!(r.trace.units(), ["trigger", "call", "done"]);
+    let step = &r.trace.steps[1];
     assert_eq!(step.route.as_deref(), Some("ok"));
     let partner = &r.output.as_ref().unwrap()["partner"];
     assert_eq!(partner["ok"], true);
@@ -217,7 +219,7 @@ async fn error_statuses_route_to_error_with_the_answer() {
             Value::Null,
         )
         .await;
-        assert_eq!(r.trace.units(), ["call", "failed"], "{code}");
+        assert_eq!(r.trace.units(), ["trigger", "call", "failed"], "{code}");
         let out = r.output.unwrap();
         assert_eq!(out["failed"], true);
         let resp = &out["data"]["http_response"];
@@ -289,7 +291,7 @@ async fn retries_connection_errors_and_5xx() {
     let out = r.output.unwrap();
     assert_eq!(out["http_response"]["ok"], true);
     assert_eq!(out["http_response"]["attempts"], 3);
-    let logs: Vec<_> = r.trace.steps[0]
+    let logs: Vec<_> = r.trace.steps[1]
         .logs
         .iter()
         .map(|l| l.message.clone())
@@ -353,7 +355,7 @@ async fn allowed_hosts_are_enforced_including_redirects() {
         .error
         .to_string()
         .contains("is not in HTTP_UNIT_ALLOWED_HOSTS"));
-    assert_eq!(err.trace.steps[0].status, StepStatus::Failed);
+    assert_eq!(err.trace.steps[1].status, StepStatus::Failed);
 
     // Redirects to other hosts are refused.
     let engine = engine_for(

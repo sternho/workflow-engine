@@ -7,7 +7,7 @@ use std::{
 
 use indexmap::IndexMap;
 use opentelemetry::{trace::TraceContextExt as _, KeyValue};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tracing::{field::Empty, Instrument as _};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -107,6 +107,15 @@ impl Engine {
         self.inner.workflows.keys().cloned().collect()
     }
 
+    /// Workflows started by a `kafka_trigger` unit, with that unit's params.
+    pub fn kafka_triggers(&self) -> Vec<(String, crate::kafka::KafkaTriggerParams)> {
+        self.inner
+            .workflows
+            .iter()
+            .filter_map(|(name, wf)| wf.kafka_trigger.clone().map(|t| (name.clone(), t)))
+            .collect()
+    }
+
     pub fn has_workflow(&self, name: &str) -> bool {
         self.inner.workflows.contains_key(name)
     }
@@ -129,6 +138,7 @@ impl Engine {
             .map(|(name, wf)| WorkflowInfo {
                 name: name.clone(),
                 start: wf.start.clone(),
+                trigger: wf.trigger.clone(),
                 timeout_ms: duration_ms_u64(wf.timeout),
                 units: wf.config.units.keys().cloned().collect(),
             })
@@ -136,6 +146,17 @@ impl Engine {
     }
 
     pub async fn run(&self, name: &str, request: Value) -> Result<RunResult, RunFailure> {
+        self.run_with_data(name, request, Map::new()).await
+    }
+
+    /// Like [`run`](Self::run), with `data` already holding some values, e.g.
+    /// `data.kafka` for a run started by a Kafka message.
+    pub async fn run_with_data(
+        &self,
+        name: &str,
+        request: Value,
+        data: Map<String, Value>,
+    ) -> Result<RunResult, RunFailure> {
         let span = tracing::info_span!(
             "workflow.run",
             otel.name = format!("workflow {name}"),
@@ -149,7 +170,7 @@ impl Engine {
             .filter(|c| c.is_valid())
             .map(|c| c.trace_id().to_string());
 
-        self.run_inner(name, request, trace_id, &span)
+        self.run_inner(name, request, data, trace_id, &span)
             .instrument(span.clone())
             .await
     }
@@ -158,6 +179,7 @@ impl Engine {
         &self,
         name: &str,
         request: Value,
+        data: Map<String, Value>,
         trace_id: Option<String>,
         span: &tracing::Span,
     ) -> Result<RunResult, RunFailure> {
@@ -167,7 +189,7 @@ impl Engine {
 
         let result = match self.inner.workflows.get(name) {
             Some(wf) => {
-                self.run_with_timeout(name, wf.timeout, request, started, &progress)
+                self.run_with_timeout(name, wf.timeout, request, data, started, &progress)
                     .await
             }
             None => Err(EngineError::UnknownWorkflow(name.to_string())),
@@ -238,10 +260,12 @@ impl Engine {
         name: &str,
         timeout: Duration,
         request: Value,
+        data: Map<String, Value>,
         started: Instant,
         progress: &Arc<Mutex<Progress>>,
     ) -> Result<(RunOutcome, Option<Value>), EngineError> {
-        let ctx = Context::new(name, request).with_deadline(started + timeout);
+        let mut ctx = Context::new(name, request).with_deadline(started + timeout);
+        ctx.data.extend(data);
         let logs = ctx.log_buffer();
 
         let task = tokio::spawn({

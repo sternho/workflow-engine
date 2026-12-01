@@ -7,11 +7,15 @@ decides at runtime which branch to take next.
 ## What it is for
 
 You write the steps of a process as units (Rust types that implement
-`WorkflowUnit`) and wire them together in a config file. A client then runs a
-workflow with one HTTP call and gets back its output and a trace of what
-happened. Changing the order of steps, or which step follows a decision,
+`WorkflowUnit`) and wire them together in a config file. A workflow is started
+by an HTTP call or by a message on a Kafka topic, and ends with an HTTP answer
+or a message written to Kafka. An HTTP caller gets back the output and a trace
+of what happened. Changing the order of steps, or which step follows a decision,
 needs only a config change.
 
+- **Start, process and end units:** each workflow begins with one start unit
+  (`http_trigger`, `kafka_trigger`) and finishes in end units (`respond`,
+  `end`, `kafka_publish`); see [Unit categories](#unit-categories).
 - **Dynamic routing:** a unit decides which branch to take (`goto("high")`);
   the config maps each branch to the next unit.
 - **Ends with or without output:** a unit can return a value, or just end the run.
@@ -25,7 +29,11 @@ needs only a config change.
 
 ## Quick start
 
-Needs Rust 1.89 or newer ([rustup](https://rustup.rs)).
+Needs Rust 1.89 or newer ([rustup](https://rustup.rs)) and CMake, which
+builds the bundled librdkafka (the Kafka client). On Windows use the MSVC
+toolchain (`rustup default stable-x86_64-pc-windows-msvc`); Visual Studio
+Build Tools ship a CMake, which has to be on `PATH`:
+`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin`.
 
 ```sh
 git clone https://github.com/sternho/workflow-engine
@@ -70,11 +78,12 @@ or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
 | `src/response/`         | Response bodies the API returns (`RunResult`, `RunFailure`, `RunTrace`, `WorkflowDefinition`, ...) |
 | `src/config/`           | The config format, and where it is read from: a YAML file or MongoDB (`source.rs`, `mongo.rs`) |
 | `src/engine/`           | `Engine` (`runner.rs`), `LiveEngine` for reloads (`live.rs`), building workflows from the config, `Registry` (config `type:` names to unit constructors), errors, metrics |
+| `src/kafka/`            | Kafka settings (`KAFKA_BROKERS`) and the consumers that start `kafka_trigger` workflows |
 | `src/server/`           | HTTP handlers, OpenAPI document, CORS, request tracing |
 | `src/telemetry/`        | Logging and OpenTelemetry setup                        |
 | `config/workflows.yaml` | Sample workflows                                       |
 | `examples/custom_unit.rs` | A custom unit, run with `cargo run --example custom_unit` |
-| `tests/`                | Engine, HTTP API, timeout, telemetry, reload, editing, MongoDB and `http_request` tests |
+| `tests/`                | Engine, HTTP API, timeout, telemetry, reload, editing, MongoDB, Kafka and `http_request` tests |
 
 ## Concepts
 
@@ -117,10 +126,13 @@ and shared by all requests, so per-request state belongs in `Context`.
 default_timeout_ms: 30000     # optional, for workflows without timeout_ms
 workflows:
   order_approval:
-    start: validate            # first unit
+    start: trigger             # the start unit
     max_steps: 100             # optional loop guard
     timeout_ms: 5000           # optional, stop the run after 5 s
     units:
+      trigger:
+        type: http_trigger     # started by POST /run
+        next: validate
       validate:
         type: validate         # registered unit type
         params:                # constructor params
@@ -138,9 +150,55 @@ workflows:
       # ...
 ```
 
-The config is checked at startup: unknown unit types, bad params, and a
-`start`, `routes` or `next` that points to a unit that does not exist all stop
-the server from starting.
+The config is checked at startup: unknown unit types, bad params, a
+`start`, `routes` or `next` that points to a unit that does not exist, and
+units out of their place (see below) all stop the server from starting.
+
+### Unit categories
+
+Every unit type is a **start**, **process** or **end** unit. `GET /unit-types`
+returns each type's `category`, and the workflow editor groups its palette by it.
+
+| Category  | Built-in types                         | Rules                                        |
+|-----------|----------------------------------------|----------------------------------------------|
+| `start`   | `http_trigger`, `kafka_trigger`        | Exactly one per workflow, and it is the workflow's `start`. No `routes` or `next` may lead to it. |
+| `process` | `validate`, `require_fields`, `threshold`, `set_values`, `http_request` | Anywhere in between. |
+| `end`     | `respond`, `end`, `kafka_publish`      | No `routes` or `next`: the run finishes here. |
+
+`GET /workflows` shows how each workflow starts:
+`"trigger": { "type": "http" }` or `{ "type": "kafka", "topic": "orders" }`.
+A custom unit is a `process` unit unless it is registered with
+`.describe(name, UnitDoc { category: UnitCategory::Start, .. })` (or `End`).
+
+```yaml
+workflows:
+  # Started by POST /run, answered over HTTP.
+  order_approval:
+    start: trigger
+    units:
+      trigger: { type: http_trigger, next: validate }
+      # ... process units ...
+      respond: { type: respond }
+
+  # Started by each message on `orders`, result written to `order-results`.
+  order_events:
+    start: orders_in
+    units:
+      orders_in:
+        type: kafka_trigger
+        params: { topic: orders, start_from: latest }
+        next: mark
+      mark:
+        type: set_values
+        params: { values: { status: received } }
+        next: publish
+      publish:
+        type: kafka_publish
+        params:
+          topic: order-results
+          key: "{{request.order_id}}"
+          value: { order: "{{request.order_id}}", status: "{{data.status}}" }
+```
 
 See [`config/workflows.yaml`](config/workflows.yaml) for a full example.
 
@@ -228,7 +286,7 @@ curl localhost:8080/unit-types
 
 # Read a workflow to change it: its config plus a version
 curl localhost:8080/workflows/order_approval/config
-# {"name":"order_approval","version":3,"config":{"start":"validate", ...}}
+# {"name":"order_approval","version":3,"config":{"start":"trigger", ...}}
 
 # Check a draft without saving (no token needed)
 curl -XPUT 'localhost:8080/workflows/order_approval?dry_run=true' \
@@ -313,6 +371,8 @@ working example, run `cargo run --example custom_unit`.
 
 | type             | params                          | routes / behaviour                                        |
 |------------------|---------------------------------|-----------------------------------------------------------|
+| `http_trigger`   |                                 | start: run by `POST /run`; follows `next`                  |
+| `kafka_trigger`  | `topic`, `group_id?`, `start_from?` | start: run for each message on `topic`; follows `next`; see below |
 | `validate`       | `required?: [..]`, `rules?: {field: rule}` | `ok`, `invalid` (sets `data.validation_errors`); see below |
 | `require_fields` | `fields: [..]`                  | `ok`, `missing` (sets `data.missing_fields`)              |
 | `threshold`      | `field`, `threshold`            | `high` (>=), `low`                                         |
@@ -320,6 +380,49 @@ working example, run `cargo run --example custom_unit`.
 | `respond`        | `body?`, `include_data?`        | outputs `body`, or `data` if there is no `body`            |
 | `end`            |                                 | ends with no output                                       |
 | `http_request`   | `url`, `method?`, `headers?`, `body?`, `timeout_ms?`, `retries?`, `save_as?` | calls another service; `ok` (2xx), `error`; see below |
+| `kafka_publish`  | `topic`, `key?`, `value?`, `headers?`, `timeout_ms?` | end: writes a message, outputs `{ topic, partition, offset }`; see below |
+
+#### Kafka: `kafka_trigger` and `kafka_publish`
+
+Both need the server to be started with `KAFKA_BROKERS` (e.g.
+`localhost:9092`); without it a workflow that uses them is rejected. Brokers
+are set for the whole server, not per unit, so editing a workflow cannot point
+the server at another cluster. Other librdkafka settings come from
+`KAFKA_CONFIG_*` variables: `KAFKA_CONFIG_SECURITY_PROTOCOL=SASL_PLAINTEXT`
+sets `security.protocol`, `KAFKA_CONFIG_SASL_USERNAME` sets `sasl.username`.
+SSL is not built in.
+
+**`kafka_trigger`** subscribes to `topic` in consumer group `group_id`
+(default `workflow-engine.<workflow>`). A new group starts at the `latest`
+messages, or the `earliest` with `start_from: earliest`. For each message:
+
+- the run's `request` is the message value (parsed JSON, or text);
+- `data.kafka` is `{ topic, partition, offset, key, timestamp }`;
+- the offset is committed once the run has finished, whatever its outcome
+  (at least once: a message may run again after a crash). Failed runs are
+  logged.
+
+Messages of one workflow are handled one at a time. Consumers start with the
+server and follow every reload, save and delete: a new `kafka_trigger` starts
+consuming at once, a removed one stops after its current run. `POST /run`
+runs such a workflow too, which helps testing.
+
+**`kafka_publish`** renders `topic`, `key`, `value` (default `"{{data}}"`) and
+`headers` with the same placeholders as `http_request`, writes the message,
+and waits for the broker to confirm it. An object or array value is sent as
+JSON, a string as it is. The run ends with
+`{ "topic": ..., "partition": 0, "offset": 42 }` as its output, so an HTTP
+caller learns where it went; if the write fails, the run fails.
+
+```yaml
+publish:
+  type: kafka_publish
+  params:
+    topic: order-results
+    key: "{{request.order_id}}"
+    value: { order: "{{request.order_id}}", status: "{{data.status}}" }
+    headers: { source: "{{workflow}}" }
+```
 
 #### `http_request`: calling other services
 
@@ -443,6 +546,8 @@ cargo run -- --help
 | `ADMIN_TOKEN`        | (none)                  | Bearer token required to reload, save and delete workflows |
 | `BIND_ADDR`          | `0.0.0.0:8080`          | Address to listen on                            |
 | `RUST_LOG`           | `info`                  | Log level                                       |
+| `KAFKA_BROKERS`      | (none)                  | Kafka bootstrap servers; needed by `kafka_trigger` and `kafka_publish` |
+| `KAFKA_CONFIG_*`     | (none)                  | Further librdkafka settings: `KAFKA_CONFIG_SASL_MECHANISM` sets `sasl.mechanism` |
 | `HTTP_UNIT_ALLOWED_HOSTS` | (any)               | Hosts `http_request` units may call, comma-separated; `*.example.com` for subdomains |
 | `WORKFLOW_SECRET_*`  | (none)                  | Values workflows can use as `{{env.WORKFLOW_SECRET_...}}`, e.g. API keys |
 | `CORS_ALLOW_ORIGINS` | (none)                  | Comma-separated origins allowed to call the API from a browser, or `*`. Needed when a UI such as [workflow-ui](https://github.com/sternho/workflow-ui) is served from another origin. |
@@ -678,3 +783,11 @@ MONGODB_TEST_URI=mongodb://localhost:27017 cargo test
 ```
 
 CI runs them against a MongoDB service container.
+
+The Kafka tests against a broker (`tests/kafka.rs`) are skipped unless
+`KAFKA_TEST_BROKERS` is set:
+
+```sh
+docker run -d -p 9092:9092 apache/kafka
+KAFKA_TEST_BROKERS=localhost:9092 cargo test
+```

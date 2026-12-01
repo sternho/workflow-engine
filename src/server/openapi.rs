@@ -9,13 +9,13 @@ use utoipa::{
 use super::handlers;
 use crate::{
     config::{Position, UnitConfig, WorkflowConfig},
-    engine::{ReloadReport, SaveReport, StoredWorkflow, UnitTypeInfo},
+    engine::{ReloadReport, SaveReport, StoredWorkflow, UnitCategory, UnitTypeInfo},
     request::RunRequest,
     request::SaveWorkflowRequest,
     response::{
         CheckResult, Edge, EdgeKind, ErrorBody, Health, LogEntry, LogLevel, RunFailure, RunOutcome,
-        RunResult, RunTrace, StepStatus, StepTrace, UnitTypeList, WorkflowDefinition, WorkflowInfo,
-        WorkflowList,
+        RunResult, RunTrace, StepStatus, StepTrace, TriggerInfo, UnitTypeList, WorkflowDefinition,
+        WorkflowInfo, WorkflowList,
     },
 };
 
@@ -46,7 +46,8 @@ pub const SWAGGER_UI_PATH: &str = "/swagger-ui";
         RunRequest, RunResult, RunFailure, RunOutcome, RunTrace, StepTrace, StepStatus,
         LogEntry, LogLevel, WorkflowList, WorkflowInfo, WorkflowDefinition, UnitConfig, Edge,
         EdgeKind, ErrorBody, Health, ReloadReport, UnitTypeList, UnitTypeInfo, StoredWorkflow,
-        SaveReport, SaveWorkflowRequest, CheckResult, WorkflowConfig, Position,
+        SaveReport, SaveWorkflowRequest, CheckResult, WorkflowConfig, Position, TriggerInfo,
+        UnitCategory,
     )),
     modifiers(&AdminToken),
     tags(

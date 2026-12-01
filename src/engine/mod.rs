@@ -23,7 +23,7 @@ pub use live::{
     validate_workflow_name, EditError, LiveEngine, ReloadError, ReloadReport, SaveReport,
     StoredWorkflow,
 };
-pub use registry::{Registry, UnitDoc, UnitTypeInfo};
+pub use registry::{Registry, UnitCategory, UnitDoc, UnitTypeInfo};
 pub use runner::Engine;
 
 pub(crate) fn millis(d: Duration) -> f64 {

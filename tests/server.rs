@@ -52,12 +52,12 @@ async fn run_returns_output_and_trace() {
     assert_eq!(body["output"], json!({"status": "approved"}));
     assert_eq!(
         units(&body),
-        ["validate", "check_amount", "approve", "respond"]
+        ["trigger", "validate", "check_amount", "approve", "respond"]
     );
     assert!(body["trace"]["duration_ms"].is_number());
     assert!(body["trace"]["started_at_unix_ms"].is_u64());
 
-    let step = &body["trace"]["steps"][1];
+    let step = &body["trace"]["steps"][2];
     assert_eq!(step["type"], "threshold");
     assert_eq!(step["status"], "ok");
     assert_eq!(step["transition"], "goto");
@@ -68,8 +68,8 @@ async fn run_returns_output_and_trace() {
     assert_eq!(step["logs"][0]["level"], "info");
     assert!(step["logs"][0]["at_ms"].is_number());
     // Empty / absent fields are left out.
-    assert!(body["trace"]["steps"][0].get("logs").is_none());
-    assert!(body["trace"]["steps"][0].get("error").is_none());
+    assert!(body["trace"]["steps"][1].get("logs").is_none());
+    assert!(body["trace"]["steps"][1].get("error").is_none());
 }
 
 #[tokio::test]
@@ -101,8 +101,8 @@ async fn failing_unit_is_500_with_trace() {
         body["error"],
         "unit `check_amount` failed: field `amount` is not a number"
     );
-    assert_eq!(units(&body), ["validate", "check_amount"]);
-    let failed = &body["trace"]["steps"][1];
+    assert_eq!(units(&body), ["trigger", "validate", "check_amount"]);
+    let failed = &body["trace"]["steps"][2];
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["error"], body["error"]);
 }
@@ -162,11 +162,12 @@ async fn returns_full_workflow_definition() {
     let (status, body) = call(req).await;
     assert_eq!(status, 200);
     assert_eq!(body["name"], "order_approval");
-    assert_eq!(body["start"], "validate");
+    assert_eq!(body["start"], "trigger");
     assert_eq!(body["max_steps"], 100);
     assert_eq!(
         body["order"],
         json!([
+            "trigger",
             "validate",
             "check_amount",
             "reject",
@@ -196,7 +197,7 @@ async fn returns_full_workflow_definition() {
     );
 
     let edges = body["edges"].as_array().unwrap();
-    assert_eq!(edges.len(), 6);
+    assert_eq!(edges.len(), 7);
     assert!(edges.contains(
         &json!({"from": "validate", "to": "reject", "via": "route", "label": "invalid"})
     ));

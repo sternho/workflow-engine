@@ -1,18 +1,26 @@
 //! The units that ship with the engine, one per file. They double as
 //! examples of how to implement [`WorkflowUnit`](super::WorkflowUnit).
 //!
-//! | `type:` in the config | Unit              |
-//! |-----------------------|-------------------|
-//! | `validate`            | [`Validate`]      |
-//! | `require_fields`      | [`RequireFields`] |
-//! | `threshold`           | [`Threshold`]     |
-//! | `set_values`          | [`SetValues`]     |
-//! | `respond`             | [`Respond`]       |
-//! | `end`                 | [`End`]           |
-//! | `http_request`        | [`HttpRequest`]   |
+//! Each type is a start, process or end unit (see
+//! [`UnitCategory`](crate::engine::UnitCategory)).
+//!
+//! | `type:` in the config | Unit              | Category |
+//! |-----------------------|-------------------|----------|
+//! | `http_trigger`        | [`HttpTrigger`]   | start    |
+//! | `kafka_trigger`       | [`KafkaTrigger`]  | start    |
+//! | `validate`            | [`Validate`]      | process  |
+//! | `require_fields`      | [`RequireFields`] | process  |
+//! | `threshold`           | [`Threshold`]     | process  |
+//! | `set_values`          | [`SetValues`]     | process  |
+//! | `respond`             | [`Respond`]       | end      |
+//! | `end`                 | [`End`]           | end      |
+//! | `http_request`        | [`HttpRequest`]   | process  |
+//! | `kafka_publish`       | [`KafkaPublish`]  | end      |
 
 mod end;
 mod http_request;
+mod http_trigger;
+mod kafka;
 mod require_fields;
 mod respond;
 mod set_values;
@@ -21,6 +29,8 @@ mod validate;
 
 pub use end::End;
 pub use http_request::{HttpPolicy, HttpRequest, HttpRequestParams};
+pub use http_trigger::HttpTrigger;
+pub use kafka::{KafkaPublish, KafkaPublishParams, KafkaTrigger};
 pub use require_fields::RequireFields;
 pub use respond::Respond;
 pub use set_values::SetValues;
@@ -31,7 +41,81 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::{engine::UnitDoc, Registry};
+use crate::{
+    engine::{UnitCategory, UnitDoc},
+    kafka::{KafkaSettings, KafkaTriggerParams},
+    Registry,
+};
+
+/// `type:` of the start unit for workflows run by `POST /run`.
+pub const HTTP_TRIGGER: &str = "http_trigger";
+/// `type:` of the start unit for workflows run by Kafka messages.
+pub const KAFKA_TRIGGER: &str = "kafka_trigger";
+/// `type:` of the end unit that writes to Kafka.
+pub const KAFKA_PUBLISH: &str = "kafka_publish";
+
+/// Registers `kafka_trigger` and `kafka_publish`. Without `settings`
+/// (`KAFKA_BROKERS` not set) a workflow using them is rejected when loaded.
+pub fn register_kafka(registry: &mut Registry, settings: Option<KafkaSettings>) {
+    let settings = Arc::new(settings);
+    let need = |s: &Option<KafkaSettings>| -> anyhow::Result<KafkaSettings> {
+        s.clone().ok_or_else(|| {
+            anyhow::anyhow!("Kafka is not configured: start the server with KAFKA_BROKERS")
+        })
+    };
+
+    let s = settings.clone();
+    registry
+        .register_factory(KAFKA_TRIGGER, move |params| {
+            need(&s)?;
+            let params: KafkaTriggerParams = serde_json::from_value(params.clone())?;
+            params.check()?;
+            Ok(Arc::new(KafkaTrigger { params }) as Arc<dyn crate::WorkflowUnit>)
+        })
+        .describe(
+            KAFKA_TRIGGER,
+            UnitDoc {
+                description: "Runs the workflow for each message on a Kafka topic. The message                               value is the request; data.kafka has topic, partition, offset                               and key.",
+                category: UnitCategory::Start,
+                routes: &[],
+                ends: false,
+                params_example: json!({ "topic": "orders", "start_from": "latest" }),
+            },
+        );
+
+    // Built on first use, then shared by every kafka_publish unit.
+    let producer = Arc::new(std::sync::OnceLock::new());
+    registry
+        .register_factory(KAFKA_PUBLISH, move |params| {
+            let settings = need(&settings)?;
+            let params: KafkaPublishParams = serde_json::from_value(params.clone())?;
+            let producer = match producer.get() {
+                Some(p) => p,
+                None => {
+                    let built: rdkafka::producer::FutureProducer = settings
+                        .client_config()
+                        .create()
+                        .map_err(|e| anyhow::anyhow!("cannot create Kafka producer: {e}"))?;
+                    producer.get_or_init(|| built)
+                }
+            };
+            Ok(Arc::new(KafkaPublish::new(params, producer.clone())?) as Arc<dyn crate::WorkflowUnit>)
+        })
+        .describe(
+            KAFKA_PUBLISH,
+            UnitDoc {
+                description: "Writes a message to a Kafka topic and ends the workflow with its                               topic, partition and offset. value defaults to {{data}}.",
+                category: UnitCategory::End,
+                routes: &[],
+                ends: true,
+                params_example: json!({
+                    "topic": "results",
+                    "key": "{{request.id}}",
+                    "value": "{{data}}"
+                }),
+            },
+        );
+}
 
 /// Registers `http_request` with the given limits. [`register_builtins`]
 /// uses [`HttpPolicy::from_env`].
@@ -62,6 +146,7 @@ pub fn register_http_request(registry: &mut Registry, policy: HttpPolicy) {
                               body may use {{request.x}}, {{data.x}}, {{env.WORKFLOW_SECRET_X}}. \
                               The answer goes to data.http_response.",
                 routes: &["ok", "error"],
+                category: UnitCategory::Process,
                 ends: false,
                 params_example: json!({
                     "url": "https://example.com/hook",
@@ -78,10 +163,22 @@ pub fn register_http_request(registry: &mut Registry, policy: HttpPolicy) {
 /// Registers every built-in unit under its config `type:` name.
 pub fn register_builtins(registry: &mut Registry) {
     registry
+        .register::<HttpTrigger>(HTTP_TRIGGER)
+        .describe(
+            HTTP_TRIGGER,
+            UnitDoc {
+                description: "Runs the workflow when it is called with POST /run; the posted                               request is the run's request.",
+                category: UnitCategory::Start,
+                routes: &[],
+                ends: false,
+                params_example: json!({}),
+            },
+        )
         .register::<Validate>("validate")
         .describe(
             "validate",
             UnitDoc {
+                category: UnitCategory::Process,
                 description: "Checks required fields and per-field rules (type, min/max, \
                               length, one_of). Problems go to data.validation_errors.",
                 routes: &["ok", "invalid"],
@@ -96,6 +193,7 @@ pub fn register_builtins(registry: &mut Registry) {
         .describe(
             "require_fields",
             UnitDoc {
+                category: UnitCategory::Process,
                 description: "Checks that fields are present. Missing ones go to \
                               data.missing_fields.",
                 routes: &["ok", "missing"],
@@ -107,6 +205,7 @@ pub fn register_builtins(registry: &mut Registry) {
         .describe(
             "threshold",
             UnitDoc {
+                category: UnitCategory::Process,
                 description: "Compares a number field with a threshold.",
                 routes: &["high", "low"],
                 ends: false,
@@ -117,6 +216,7 @@ pub fn register_builtins(registry: &mut Registry) {
         .describe(
             "set_values",
             UnitDoc {
+                category: UnitCategory::Process,
                 description: "Writes fixed values into data, then follows next.",
                 routes: &[],
                 ends: false,
@@ -127,6 +227,7 @@ pub fn register_builtins(registry: &mut Registry) {
         .describe(
             "respond",
             UnitDoc {
+                category: UnitCategory::End,
                 description: "Ends the workflow with an output: body, or data if there \
                               is no body.",
                 routes: &[],
@@ -138,6 +239,7 @@ pub fn register_builtins(registry: &mut Registry) {
         .describe(
             "end",
             UnitDoc {
+                category: UnitCategory::End,
                 description: "Ends the workflow without output.",
                 routes: &[],
                 ends: true,
@@ -145,4 +247,5 @@ pub fn register_builtins(registry: &mut Registry) {
             },
         );
     register_http_request(registry, HttpPolicy::from_env());
+    register_kafka(registry, KafkaSettings::from_env());
 }

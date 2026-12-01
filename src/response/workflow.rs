@@ -39,8 +39,23 @@ pub struct CheckResult {
 pub struct WorkflowInfo {
     pub name: String,
     pub start: String,
+    /// How a run of this workflow begins.
+    pub trigger: TriggerInfo,
     pub timeout_ms: u64,
     pub units: Vec<String>,
+}
+
+/// How a workflow's runs begin: its start unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TriggerInfo {
+    /// `http` (`POST /run`), `kafka` (a message on `topic`), or the type of
+    /// a custom start unit.
+    #[serde(rename = "type")]
+    #[schema(example = "kafka")]
+    pub kind: String,
+    /// The Kafka topic, for `kafka`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
 }
 
 /// The full definition of a workflow, as returned by `GET /workflows/{name}`.

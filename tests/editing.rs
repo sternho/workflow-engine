@@ -47,9 +47,10 @@ async fn send(
 
 fn hello(body: &str) -> Value {
     json!({
-        "start": "a",
+        "start": "in",
         "timeout_ms": 2000,
         "units": {
+            "in": { "type": "http_trigger", "next": "a" },
             "a": { "type": "set_values", "params": { "values": { "seen": true } }, "next": "b" },
             "b": { "type": "respond", "params": { "body": body } }
         },
@@ -80,6 +81,9 @@ async fn unit_types_are_listed_with_their_docs() {
         [
             "end",
             "http_request",
+            "http_trigger",
+            "kafka_publish",
+            "kafka_trigger",
             "require_fields",
             "respond",
             "set_values",
@@ -87,6 +91,19 @@ async fn unit_types_are_listed_with_their_docs() {
             "validate"
         ]
     );
+    let category =
+        |name: &str| types.iter().find(|t| t["name"] == name).unwrap()["category"].clone();
+    for (name, expected) in [
+        ("http_trigger", "start"),
+        ("kafka_trigger", "start"),
+        ("validate", "process"),
+        ("http_request", "process"),
+        ("respond", "end"),
+        ("end", "end"),
+        ("kafka_publish", "end"),
+    ] {
+        assert_eq!(category(name), expected, "{name}");
+    }
     let threshold = types.iter().find(|t| t["name"] == "threshold").unwrap();
     assert_eq!(threshold["routes"], json!(["high", "low"]));
     assert_eq!(threshold["ends"], false);
@@ -106,7 +123,7 @@ async fn file_source_is_read_only_but_can_check() {
     let (status, stored) = send(&app, "GET", "/workflows/audit_log/config", None, None).await;
     assert_eq!(status, 200);
     assert!(stored.get("version").is_none());
-    assert_eq!(stored["config"]["start"], "mark");
+    assert_eq!(stored["config"]["start"], "trigger");
 
     let (status, body) = send(
         &app,
@@ -118,7 +135,7 @@ async fn file_source_is_read_only_but_can_check() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["valid"], true);
-    assert_eq!(body["definition"]["order"], json!(["a", "b"]));
+    assert_eq!(body["definition"]["order"], json!(["in", "a", "b"]));
 
     let (status, body) = send(
         &app,
@@ -173,6 +190,36 @@ async fn invalid_workflows_are_rejected_with_the_reason() {
             "w",
             json!({ "start": "a", "unitz": {} }),
             "unknown field `unitz`",
+        ),
+        (
+            "w",
+            json!({ "start": "a", "units": { "a": { "type": "set_values", "params": { "values": {} } } } }),
+            "is not a start unit",
+        ),
+        (
+            "w",
+            json!({ "start": "a", "units": {
+                "a": { "type": "http_trigger", "next": "b" },
+                "b": { "type": "http_trigger" }
+            } }),
+            "a workflow has one start unit",
+        ),
+        (
+            "w",
+            json!({ "start": "a", "units": {
+                "a": { "type": "http_trigger", "next": "b" },
+                "b": { "type": "set_values", "params": { "values": {} }, "next": "a" }
+            } }),
+            "points to start unit `a`",
+        ),
+        (
+            "w",
+            json!({ "start": "a", "units": {
+                "a": { "type": "http_trigger", "next": "b" },
+                "b": { "type": "respond", "next": "c" },
+                "c": { "type": "end" }
+            } }),
+            "end unit (type `respond`) cannot have routes or next",
         ),
         (
             "bad name",
@@ -392,7 +439,7 @@ async fn imported_and_hand_written_documents_can_be_edited() {
 
     // Written by hand without a version: counts as 0.
     t.db.collection::<mongodb::bson::Document>("workflows")
-        .insert_one(doc! { "_id": "manual", "start": "a", "units": { "a": { "type": "end" } } })
+        .insert_one(doc! { "_id": "manual", "start": "t", "units": { "t": { "type": "http_trigger", "next": "a" }, "a": { "type": "end" } } })
         .await
         .unwrap();
     let (_, stored) = send(&app, "GET", "/workflows/manual/config", None, None).await;

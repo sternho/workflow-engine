@@ -1,5 +1,7 @@
 //! POST /admin/reload with a YAML file as the config source.
 
+mod common;
+
 use std::{path::Path, time::Duration};
 
 use async_trait::async_trait;
@@ -11,7 +13,7 @@ use tower::ServiceExt;
 use workflow_engine::{
     config::ConfigSource,
     server::{self, ServerOptions},
-    Context, Engine, EngineConfig, LiveEngine, Registry, WorkflowUnit,
+    Context, Engine, LiveEngine, Registry, WorkflowUnit,
 };
 
 const V1: &str = r#"
@@ -118,7 +120,7 @@ async fn run(app: &Router, workflow: &str) -> (u16, Value) {
 async fn reload_reports_and_applies_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workflows.yaml");
-    std::fs::write(&path, V1).unwrap();
+    std::fs::write(&path, common::yaml_text(V1)).unwrap();
     let app = app(&path, None).await;
 
     // Nothing changed yet.
@@ -129,7 +131,7 @@ async fn reload_reports_and_applies_changes() {
     assert_eq!(body["removed"], json!([]));
     assert_eq!(body["changed"], json!([]));
 
-    std::fs::write(&path, V2).unwrap();
+    std::fs::write(&path, common::yaml_text(V2)).unwrap();
     let (status, body) = call(&app, reload_req(None)).await;
     assert_eq!(status, 200);
     assert_eq!(body["workflows"], json!(["keep", "change", "fresh"]));
@@ -146,7 +148,7 @@ async fn reload_reports_and_applies_changes() {
 async fn bad_config_keeps_the_current_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workflows.yaml");
-    std::fs::write(&path, V1).unwrap();
+    std::fs::write(&path, common::yaml_text(V1)).unwrap();
     let app = app(&path, None).await;
 
     // Valid YAML, invalid workflow.
@@ -198,7 +200,7 @@ async fn bad_config_keeps_the_current_one() {
 async fn admin_token_is_required_when_set() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workflows.yaml");
-    std::fs::write(&path, V1).unwrap();
+    std::fs::write(&path, common::yaml_text(V1)).unwrap();
     let app = app(&path, Some("s3cret")).await;
 
     for token in [None, Some("wrong"), Some("s3cre"), Some("s3cret!")] {
@@ -216,7 +218,7 @@ async fn admin_token_is_required_when_set() {
 async fn runs_in_progress_finish_on_their_config() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workflows.yaml");
-    std::fs::write(&path, V1).unwrap();
+    std::fs::write(&path, common::yaml_text(V1)).unwrap();
     let app = app(&path, None).await;
 
     let in_flight = tokio::spawn({
@@ -226,7 +228,7 @@ async fn runs_in_progress_finish_on_their_config() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     // V2 removes `slow` while it is running.
-    std::fs::write(&path, V2).unwrap();
+    std::fs::write(&path, common::yaml_text(V2)).unwrap();
     assert_eq!(call(&app, reload_req(None)).await.0, 200);
     assert_eq!(run(&app, "slow").await.0, 404);
 
@@ -237,7 +239,7 @@ async fn runs_in_progress_finish_on_their_config() {
 
 #[tokio::test]
 async fn reload_without_a_source_is_501() {
-    let cfg = EngineConfig::from_yaml_str(V2).unwrap();
+    let cfg = common::yaml(V2);
     let app = server::router(Engine::new(&cfg, &registry()).unwrap());
     let (status, body) = call(&app, reload_req(None)).await;
     assert_eq!(status, 501);
@@ -248,9 +250,9 @@ async fn reload_without_a_source_is_501() {
 async fn concurrent_reloads_all_succeed() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("workflows.yaml");
-    std::fs::write(&path, V1).unwrap();
+    std::fs::write(&path, common::yaml_text(V1)).unwrap();
     let app = app(&path, None).await;
-    std::fs::write(&path, V2).unwrap();
+    std::fs::write(&path, common::yaml_text(V2)).unwrap();
 
     let results =
         futures_util::future::join_all((0..8).map(|_| call(&app, reload_req(None)))).await;

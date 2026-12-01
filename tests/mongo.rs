@@ -5,6 +5,8 @@
 //!     MONGODB_TEST_URI=mongodb://localhost:27017 cargo test --test mongo
 //! Each test uses its own database and drops it afterwards.
 
+mod common;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::{body::Body, http::Request};
@@ -95,10 +97,9 @@ async fn merge_keeps_others_and_replace_removes_them() {
     let store = t.store();
     store.import(&sample(), ImportMode::Merge).await.unwrap();
 
-    let partial = EngineConfig::from_yaml_str(
+    let partial = common::yaml(
         "workflows: { audit_log: { start: a, units: { a: { type: end } } }, extra: { start: a, units: { a: { type: end } } } }",
-    )
-    .unwrap();
+    );
 
     let report = store.import(&partial, ImportMode::Merge).await.unwrap();
     assert_eq!(report.added, ["extra"]);
@@ -149,7 +150,7 @@ async fn settings_document_sets_the_default_timeout() {
     let Some(t) = TestDb::new().await else { return };
     let store = t.store();
     t.db.collection::<Document>("workflows")
-        .insert_one(doc! { "_id": "w", "start": "a", "units": { "a": { "type": "end" } } })
+        .insert_one(doc! { "_id": "w", "start": "t", "units": { "t": { "type": "http_trigger", "next": "a" }, "a": { "type": "end" } } })
         .await
         .unwrap();
 

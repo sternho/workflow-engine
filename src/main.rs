@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use anyhow::Context as _;
 use workflow_engine::{
     config::{ConfigSource, ImportMode, MongoConfigStore, DEFAULT_MONGODB_DATABASE},
+    kafka::{KafkaSettings, TriggerManager},
     server::{self, ServerOptions},
     telemetry, Engine, EngineConfig, LiveEngine, Registry,
 };
@@ -51,13 +52,22 @@ async fn serve() -> anyhow::Result<()> {
         tracing::info!(workflow = %wf.name, units = wf.units.len(), "loaded workflow");
     }
 
+    let kafka = KafkaSettings::from_env();
+    match &kafka {
+        Some(k) => tracing::info!(brokers = %k.brokers, "Kafka configured"),
+        None => tracing::info!(
+            "KAFKA_BROKERS is not set: kafka_trigger and kafka_publish are unavailable"
+        ),
+    }
+    engine.start_triggers(TriggerManager::new(kafka)).await;
+
     let admin_token = std::env::var("ADMIN_TOKEN").ok().filter(|t| !t.is_empty());
     if admin_token.is_none() {
         tracing::warn!(
             "ADMIN_TOKEN is not set: anyone who can reach the server can call POST /admin/reload"
         );
     }
-    let mut app = server::router_with(engine, ServerOptions { admin_token });
+    let mut app = server::router_with(engine.clone(), ServerOptions { admin_token });
     let cors_origins = std::env::var("CORS_ALLOW_ORIGINS").unwrap_or_default();
     if let Some(cors) = server::cors_layer(&cors_origins).context("CORS_ALLOW_ORIGINS")? {
         tracing::info!(origins = %cors_origins, "CORS enabled");
@@ -70,6 +80,7 @@ async fn serve() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    engine.stop_triggers().await;
     telemetry.shutdown();
     Ok(())
 }

@@ -4,11 +4,15 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use indexmap::IndexMap;
 
-use super::{duration_ms_u64, ConfigError, Registry};
+use super::{duration_ms_u64, ConfigError, Registry, UnitCategory};
 use crate::{
     config::WorkflowConfig,
-    response::{Edge, EdgeKind, WorkflowDefinition},
-    workflow_unit::WorkflowUnit,
+    kafka::KafkaTriggerParams,
+    response::{Edge, EdgeKind, TriggerInfo, WorkflowDefinition},
+    workflow_unit::{
+        builtin::{HTTP_TRIGGER, KAFKA_TRIGGER},
+        WorkflowUnit,
+    },
 };
 
 pub(super) struct Node {
@@ -24,6 +28,9 @@ pub(super) struct Workflow {
     pub(super) timeout: Duration,
     pub(super) nodes: BTreeMap<String, Node>,
     pub(super) config: WorkflowConfig,
+    pub(super) trigger: TriggerInfo,
+    /// Set when the workflow starts with a `kafka_trigger`.
+    pub(super) kafka_trigger: Option<KafkaTriggerParams>,
 }
 
 impl Workflow {
@@ -147,11 +154,91 @@ pub(super) fn build_workflow(
         );
     }
 
+    check_categories(name, wf, registry)?;
+
+    let start_kind = &wf.units[&wf.start].kind;
+    let kafka_trigger = if start_kind == KAFKA_TRIGGER {
+        // Already parsed once by the unit's factory, so this cannot fail.
+        let params: KafkaTriggerParams = serde_json::from_value(wf.units[&wf.start].params.clone())
+            .map_err(|e| ConfigError::BadParams {
+                workflow: name.into(),
+                unit: wf.start.clone(),
+                source: e.into(),
+            })?;
+        Some(params)
+    } else {
+        None
+    };
+    let trigger = TriggerInfo {
+        kind: match start_kind.as_str() {
+            HTTP_TRIGGER => "http".into(),
+            KAFKA_TRIGGER => "kafka".into(),
+            other => other.into(),
+        },
+        topic: kafka_trigger.as_ref().map(|t| t.topic.clone()),
+    };
+
     Ok(Workflow {
+        trigger,
+        kafka_trigger,
         start: wf.start.clone(),
         max_steps: wf.max_steps,
         timeout: Duration::from_millis(timeout_ms),
         nodes,
         config: wf.clone(),
     })
+}
+
+/// Start, process and end units each in their place: the workflow starts
+/// with its only start unit, nothing leads back to it, and end units lead
+/// nowhere.
+fn check_categories(
+    name: &str,
+    wf: &WorkflowConfig,
+    registry: &Registry,
+) -> Result<(), ConfigError> {
+    let start_kind = &wf.units[&wf.start].kind;
+    if registry.category(start_kind) != UnitCategory::Start {
+        return Err(ConfigError::StartNotTrigger {
+            workflow: name.into(),
+            start: wf.start.clone(),
+            kind: start_kind.clone(),
+        });
+    }
+    for (id, cfg) in &wf.units {
+        match registry.category(&cfg.kind) {
+            UnitCategory::Start if id != &wf.start => {
+                return Err(ConfigError::ExtraStartUnit {
+                    workflow: name.into(),
+                    unit: id.clone(),
+                    kind: cfg.kind.clone(),
+                    start: wf.start.clone(),
+                })
+            }
+            UnitCategory::End if !cfg.routes.is_empty() || cfg.next.is_some() => {
+                return Err(ConfigError::EndHasTargets {
+                    workflow: name.into(),
+                    unit: id.clone(),
+                    kind: cfg.kind.clone(),
+                })
+            }
+            _ => {}
+        }
+        let targets = cfg
+            .routes
+            .iter()
+            .map(|(label, to)| (format!("routes.{label}"), to))
+            .chain(cfg.next.iter().map(|to| ("next".to_string(), to)));
+        for (field, target) in targets {
+            if target == &wf.start {
+                return Err(ConfigError::TargetIsStart {
+                    workflow: name.into(),
+                    unit: id.clone(),
+                    field,
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }

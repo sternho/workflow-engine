@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod engine;
+pub mod kafka;
 pub mod request;
 pub mod response;
 pub mod server;

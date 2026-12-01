@@ -1,5 +1,10 @@
-# Each workflow is a graph of units.
-#   type:   the name a unit was registered under (see src/units, src/main.rs)
+# Each workflow is a graph of units. Every unit type is one of:
+#   start:   how a run begins; each workflow has exactly one, as its `start`
+#            (http_trigger: POST /run, kafka_trigger: a Kafka message)
+#   process: does work and picks the next unit (validate, threshold, ...)
+#   end:     finishes the run (respond, end, kafka_publish)
+#
+#   type:   the name a unit was registered under (see src/workflow_unit/builtin, src/main.rs)
 #   params: passed to the unit's constructor
 #   routes: label the unit returns from `next()` -> id of the unit to run next
 #   next:   unit to run when the unit returns Transition::Default
@@ -13,9 +18,13 @@ default_timeout_ms: 30000
 
 workflows:
   order_approval:
-    start: validate
+    start: trigger
     timeout_ms: 5000
     units:
+      trigger:
+        type: http_trigger
+        next: validate
+
       validate:
         type: validate
         params:
@@ -54,8 +63,11 @@ workflows:
 
   # Runs and returns no output.
   audit_log:
-    start: mark
+    start: trigger
     units:
+      trigger:
+        type: http_trigger
+        next: mark
       mark:
         type: set_values
         params: { values: { logged: true } }
