@@ -1,3 +1,5 @@
+mod common;
+
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -7,7 +9,7 @@ use workflow_engine::{
 };
 
 fn engine(yaml: &str, registry: &Registry) -> Engine {
-    Engine::new(&EngineConfig::from_yaml_str(yaml).unwrap(), registry).unwrap()
+    Engine::new(&common::yaml(yaml), registry).unwrap()
 }
 
 fn config_error(yaml: &str) -> String {
@@ -33,7 +35,7 @@ async fn low_amount_is_approved() {
     assert_eq!(r.output, Some(json!({"status": "approved"})));
     assert_eq!(
         r.trace.units(),
-        ["validate", "check_amount", "approve", "respond"]
+        ["trigger", "validate", "check_amount", "approve", "respond"]
     );
 }
 
@@ -49,7 +51,13 @@ async fn high_amount_goes_to_review() {
     assert_eq!(r.output, Some(json!({"status": "pending_review"})));
     assert_eq!(
         r.trace.units(),
-        ["validate", "check_amount", "manual_review", "respond"]
+        [
+            "trigger",
+            "validate",
+            "check_amount",
+            "manual_review",
+            "respond"
+        ]
     );
 }
 
@@ -65,7 +73,7 @@ async fn missing_fields_are_rejected() {
             {"field": "customer_id", "message": "is required"}
         ]}}))
     );
-    assert_eq!(r.trace.units(), ["validate", "reject"]);
+    assert_eq!(r.trace.units(), ["trigger", "validate", "reject"]);
 }
 
 #[tokio::test]
@@ -192,7 +200,7 @@ workflows:
         .await
         .unwrap();
     assert_eq!(r.output, Some(json!({"missing_fields": ["b"]})));
-    assert_eq!(r.trace.steps[0].route.as_deref(), Some("missing"));
+    assert_eq!(r.trace.steps[1].route.as_deref(), Some("missing"));
 }
 
 #[tokio::test]
@@ -200,7 +208,7 @@ async fn end_returns_no_output() {
     let r = sample().run("audit_log", Value::Null).await.unwrap();
     assert_eq!(r.outcome, RunOutcome::Ended);
     assert_eq!(r.output, None);
-    assert_eq!(r.trace.units(), ["mark", "done"]);
+    assert_eq!(r.trace.units(), ["trigger", "mark", "done"]);
 }
 
 #[tokio::test]
@@ -222,7 +230,7 @@ async fn unit_error_is_reported_with_trace() {
     assert!(
         matches!(err.error, EngineError::UnitFailed { ref unit, .. } if unit == "check_amount")
     );
-    assert_eq!(err.trace.units(), ["validate", "check_amount"]);
+    assert_eq!(err.trace.units(), ["trigger", "validate", "check_amount"]);
 }
 
 /// A unit that overrides only `next`, picking a branch from the request.
@@ -267,7 +275,7 @@ async fn custom_unit_chooses_branch() {
     // `noop` has no `next`, so the run ends with no output.
     let r = e.run("w", json!({"go": "right"})).await.unwrap();
     assert_eq!(r.outcome, RunOutcome::Ended);
-    assert_eq!(r.trace.units(), ["a", "c"]);
+    assert_eq!(r.trace.units(), ["trigger", "a", "c"]);
 
     let err = e.run("w", json!({"go": "up"})).await.unwrap_err();
     assert!(matches!(err.error, EngineError::UnknownRoute { ref label, .. } if label == "up"));
@@ -330,14 +338,14 @@ async fn trace_has_timing_transitions_and_logs() {
     assert!(t.started_at_unix_ms > 0);
     assert!(t.duration_ms >= t.steps.iter().map(|s| s.duration_ms).sum::<f64>());
 
-    let check = &t.steps[1];
+    let check = &t.steps[2];
     assert_eq!(check.unit, "check_amount");
     assert_eq!(check.kind, "threshold");
     assert_eq!(check.status, StepStatus::Ok);
     assert_eq!(check.transition, Some("goto"));
     assert_eq!(check.route.as_deref(), Some("high"));
     assert_eq!(check.next.as_deref(), Some("manual_review"));
-    assert!(check.start_ms >= t.steps[0].start_ms);
+    assert!(check.start_ms >= t.steps[1].start_ms);
     assert_eq!(check.logs.len(), 1);
     assert_eq!(check.logs[0].level, LogLevel::Info);
     assert_eq!(
@@ -379,8 +387,8 @@ async fn failed_step_keeps_logs_and_error() {
         .await
         .unwrap_err();
 
-    assert_eq!(err.trace.units(), ["a", "n"]);
-    let step = &err.trace.steps[1];
+    assert_eq!(err.trace.units(), ["trigger", "a", "n"]);
+    let step = &err.trace.steps[2];
     assert_eq!(step.status, StepStatus::Failed);
     assert_eq!(step.transition, None);
     assert_eq!(
@@ -401,7 +409,7 @@ async fn failed_step_keeps_logs_and_error() {
         ]
     );
     // Logs belong to the unit that wrote them.
-    assert!(err.trace.steps[0].logs.is_empty());
+    assert!(err.trace.steps[1].logs.is_empty());
 }
 
 #[tokio::test]
@@ -410,7 +418,7 @@ async fn unknown_route_is_recorded_on_the_step() {
         .run("w", json!({"go": "up"}))
         .await
         .unwrap_err();
-    let step = &err.trace.steps[0];
+    let step = &err.trace.steps[1];
     assert_eq!(step.status, StepStatus::Failed);
     assert_eq!(step.transition, Some("goto"));
     assert_eq!(step.route.as_deref(), Some("up"));
@@ -429,8 +437,8 @@ workflows:
       orphan: { type: noop, next: b }
 "#;
     let def = engine(yaml, &custom_registry()).workflow("w").unwrap();
-    assert_eq!(def.order, ["a", "b", "orphan"]);
+    assert_eq!(def.order, ["trigger", "a", "b", "orphan"]);
     assert_eq!(def.unreachable, ["orphan"]);
-    assert_eq!(def.edges.len(), 2);
+    assert_eq!(def.edges.len(), 3);
     assert!(engine(yaml, &custom_registry()).workflow("nope").is_none());
 }

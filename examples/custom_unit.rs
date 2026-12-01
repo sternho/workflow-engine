@@ -44,8 +44,11 @@ impl WorkflowUnit for RiskScore {
 const CONFIG: &str = r#"
 workflows:
   signup:
-    start: score
+    start: trigger
     units:
+      trigger:
+        type: http_trigger
+        next: score
       score:
         type: risk_score
         params: { limit: 20 }

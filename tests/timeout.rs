@@ -1,5 +1,7 @@
 //! Workflow timeouts: every way a run can take too long gets stopped.
 
+mod common;
+
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -130,7 +132,7 @@ fn engine() -> Engine {
         .register::<Panic>("panic")
         .register::<Noop>("noop")
         .register::<Remaining>("remaining");
-    Engine::new(&EngineConfig::from_yaml_str(CONFIG).unwrap(), &r).unwrap()
+    Engine::new(&common::yaml(CONFIG), &r).unwrap()
 }
 
 #[tokio::test]
@@ -147,10 +149,10 @@ async fn awaiting_unit_is_cancelled_with_partial_trace() {
         err.error.to_string(),
         "workflow timed out after 100 ms while running unit `nap`"
     );
-    assert_eq!(err.trace.units(), ["first", "nap"]);
-    assert_eq!(err.trace.steps[0].status, StepStatus::Ok);
+    assert_eq!(err.trace.units(), ["trigger", "first", "nap"]);
+    assert_eq!(err.trace.steps[1].status, StepStatus::Ok);
 
-    let nap = &err.trace.steps[1];
+    let nap = &err.trace.steps[2];
     assert_eq!(nap.status, StepStatus::Failed);
     assert_eq!(nap.kind, "sleep");
     assert!(nap.duration_ms >= 90.0, "{}", nap.duration_ms);
@@ -173,7 +175,7 @@ async fn blocking_unit_does_not_hold_up_the_reply() {
 async fn unit_checking_the_deadline_stops_itself() {
     let err = engine().run("spinning", Value::Null).await.unwrap_err();
     assert!(matches!(err.error, EngineError::TimedOut { unit: Some(ref u), .. } if u == "spin"));
-    assert_eq!(err.trace.steps[0].status, StepStatus::Failed);
+    assert_eq!(err.trace.steps[1].status, StepStatus::Failed);
 }
 
 #[tokio::test]
@@ -195,8 +197,8 @@ async fn config_loop_of_quick_units_is_stopped() {
 async fn panicking_unit_fails_only_its_run() {
     let err = engine().run("panicking", Value::Null).await.unwrap_err();
     assert_eq!(err.error.to_string(), "unit `p` panicked: boom");
-    assert_eq!(err.trace.units(), ["p"]);
-    assert_eq!(err.trace.steps[0].status, StepStatus::Failed);
+    assert_eq!(err.trace.units(), ["trigger", "p"]);
+    assert_eq!(err.trace.steps[1].status, StepStatus::Failed);
 }
 
 #[tokio::test]
@@ -221,9 +223,7 @@ fn timeouts_are_listed_and_validated() {
     );
 
     // Without default_timeout_ms the default is 30 s.
-    let cfg =
-        EngineConfig::from_yaml_str("workflows: { w: { start: a, units: { a: { type: end } } } }")
-            .unwrap();
+    let cfg = common::yaml("workflows: { w: { start: a, units: { a: { type: end } } } }");
     let e = Engine::new(&cfg, &Registry::with_builtins()).unwrap();
     assert_eq!(e.workflow("w").unwrap().timeout_ms, 30_000);
 

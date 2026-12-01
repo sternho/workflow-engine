@@ -5,6 +5,8 @@
 //! caches per-callsite interest, so a test in the same binary that runs
 //! without a subscriber can switch these spans off.
 
+mod common;
+
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request};
@@ -85,7 +87,7 @@ async fn spans_follow_the_request_and_join_the_callers_trace() {
         .all(|s| s.span_context.trace_id().to_string() == TRACE_ID));
 
     // First run: POST /run -> workflow -> one span per unit.
-    let ok_spans: Vec<_> = spans.iter().take(6).cloned().collect();
+    let ok_spans: Vec<_> = spans.iter().take(7).cloned().collect();
     let http = by_name(&ok_spans, "POST /run");
     let run = by_name(&ok_spans, "workflow order_approval");
     assert_eq!(http.parent_span_id.to_string(), "00f067aa0ba902b7");
@@ -97,7 +99,13 @@ async fn spans_follow_the_request_and_join_the_callers_trace() {
     );
     assert_eq!(attr(run, "workflow.outcome"), Some(&"output".into()));
 
-    let units = ["validate", "check_amount", "manual_review", "respond"];
+    let units = [
+        "trigger",
+        "validate",
+        "check_amount",
+        "manual_review",
+        "respond",
+    ];
     for unit in units {
         let span = by_name(&ok_spans, &format!("unit {unit}"));
         assert_eq!(span.parent_span_id, run.span_context.span_id(), "{unit}");
@@ -116,7 +124,7 @@ async fn spans_follow_the_request_and_join_the_callers_trace() {
         .any(|e| e.name == "amount = 5000, threshold 1000 -> high"));
 
     // Second run: the failing unit and the run are marked as errors.
-    let failed_spans: Vec<_> = spans.iter().skip(6).cloned().collect();
+    let failed_spans: Vec<_> = spans.iter().skip(7).cloned().collect();
     let failed_unit = by_name(&failed_spans, "unit check_amount");
     assert!(matches!(
         failed_unit.status,
@@ -129,4 +137,57 @@ async fn spans_follow_the_request_and_join_the_callers_trace() {
         attr(failed_http, "http.response.status_code"),
         Some(&OtelValue::I64(500))
     );
+}
+
+#[tokio::test]
+async fn http_request_unit_passes_the_trace_on() {
+    global::set_text_map_propagator(TraceContextPropagator::new());
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(InMemorySpanExporter::default())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // A service that records the traceparent it receives.
+    let received = Arc::new(std::sync::Mutex::new(None::<String>));
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post({
+            let received = received.clone();
+            move |headers: axum::http::HeaderMap| async move {
+                *received.lock().unwrap() = headers
+                    .get("traceparent")
+                    .map(|v| v.to_str().unwrap().to_string());
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let cfg: EngineConfig = common::triggered(serde_json::from_value(json!({ "workflows": { "w": {
+        "start": "call",
+        "units": { "call": { "type": "http_request", "params": { "url": format!("http://{addr}/hook") } } }
+    } } }))
+    .unwrap());
+    let engine = Engine::new(&cfg, &Registry::with_builtins()).unwrap();
+    // `call` routes to ok/error with no routes configured: the run fails
+    // after the call, which is enough here.
+    let run_trace_id = match engine.run("w", Value::Null).await {
+        Ok(r) => r.trace.trace_id,
+        Err(f) => f.trace.trace_id,
+    }
+    .expect("the run has a trace id");
+
+    let header = received
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("no traceparent sent");
+    let parts: Vec<_> = header.split('-').collect();
+    assert_eq!(parts.len(), 4, "{header}");
+    // The called service sees the run's own trace.
+    assert_eq!(parts[1], run_trace_id);
 }

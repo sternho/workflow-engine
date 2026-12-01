@@ -9,8 +9,29 @@ use crate::config::UnitConfig;
 /// Body of `GET /workflows`.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct WorkflowList {
-    /// Loaded workflows, in config-file order.
+    /// Loaded workflows, in config order.
     pub workflows: Vec<WorkflowInfo>,
+    /// Whether workflows can be created, changed and deleted through the API
+    /// (only when the config is in MongoDB).
+    pub editable: bool,
+    /// Where the config comes from, e.g. `mongodb workflow_engine.workflows`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// Body of `GET /unit-types`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnitTypeList {
+    pub unit_types: Vec<crate::engine::UnitTypeInfo>,
+}
+
+/// Body of `PUT /workflows/{name}?dry_run=true`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CheckResult {
+    /// Always true: an invalid workflow gets a 422 instead.
+    pub valid: bool,
+    /// The workflow as it would be loaded.
+    pub definition: WorkflowDefinition,
 }
 
 /// Summary of a loaded workflow, for listing.
@@ -18,8 +39,23 @@ pub struct WorkflowList {
 pub struct WorkflowInfo {
     pub name: String,
     pub start: String,
+    /// How a run of this workflow begins.
+    pub trigger: TriggerInfo,
     pub timeout_ms: u64,
     pub units: Vec<String>,
+}
+
+/// How a workflow's runs begin: its start unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct TriggerInfo {
+    /// `http` (`POST /run`), `kafka` (a message on `topic`), or the type of
+    /// a custom start unit.
+    #[serde(rename = "type")]
+    #[schema(example = "kafka")]
+    pub kind: String,
+    /// The Kafka topic, for `kafka`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
 }
 
 /// The full definition of a workflow, as returned by `GET /workflows/{name}`.
@@ -42,6 +78,9 @@ pub struct WorkflowDefinition {
     pub units: IndexMap<String, UnitConfig>,
     /// Every possible move between units, for drawing the graph.
     pub edges: Vec<Edge>,
+    /// Unit positions saved by the workflow editor, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<IndexMap<String, crate::config::Position>>,
 }
 
 /// One possible move from `from` to `to`.

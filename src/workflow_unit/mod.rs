@@ -5,6 +5,7 @@
 mod base;
 pub mod builtin;
 pub(crate) mod context;
+pub mod template;
 mod transition;
 
 pub use base::WorkflowUnit;

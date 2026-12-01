@@ -28,7 +28,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineConfig {
     /// Timeout for workflows that do not set `timeout_ms`.
@@ -37,7 +37,7 @@ pub struct EngineConfig {
     pub workflows: IndexMap<String, WorkflowConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowConfig {
     pub start: String,
@@ -45,12 +45,24 @@ pub struct WorkflowConfig {
     pub max_steps: usize,
     /// How long one run may take before it is stopped. Defaults to the
     /// config's `default_timeout_ms`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     pub units: IndexMap<String, UnitConfig>,
+    /// Where each unit sits in the workflow editor's canvas. Not used by the
+    /// engine; kept so a hand-arranged graph looks the same next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<IndexMap<String, Position>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
+/// A point on the editor's canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnitConfig {
     /// Registered unit type, see [`crate::Registry`].

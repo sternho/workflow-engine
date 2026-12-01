@@ -3,12 +3,14 @@
 //! | File          | What                                                  |
 //! |---------------|-------------------------------------------------------|
 //! | `runner.rs`   | [`Engine`]: runs a workflow, enforces the timeout     |
+//! | `live.rs`     | [`LiveEngine`]: the current engine, reloadable        |
 //! | `workflow.rs` | Builds and checks one workflow from the config        |
 //! | `registry.rs` | [`Registry`]: config `type:` names -> unit constructors |
 //! | `error.rs`    | [`ConfigError`], [`EngineError`]                      |
 //! | `metrics.rs`  | OpenTelemetry metrics                                 |
 
 mod error;
+mod live;
 mod metrics;
 mod registry;
 mod runner;
@@ -17,7 +19,11 @@ mod workflow;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use error::{ConfigError, EngineError};
-pub use registry::Registry;
+pub use live::{
+    validate_workflow_name, EditError, LiveEngine, ReloadError, ReloadReport, SaveReport,
+    StoredWorkflow,
+};
+pub use registry::{Registry, UnitCategory, UnitDoc, UnitTypeInfo};
 pub use runner::Engine;
 
 pub(crate) fn millis(d: Duration) -> f64 {
