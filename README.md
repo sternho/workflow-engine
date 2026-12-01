@@ -65,6 +65,7 @@ or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
 | `src/lib.rs`            | Library root: declares the modules below, re-exports the main types |
 | `src/workflow_unit/`    | `WorkflowUnit` (`base.rs`), `Context`, `Transition`    |
 | `src/workflow_unit/builtin/` | Built-in units, one file each (`validate.rs`, `threshold.rs`, ...) |
+| `src/workflow_unit/template.rs` | `{{request.x}}` / `{{data.x}}` / `{{env.WORKFLOW_SECRET_X}}` placeholders in params |
 | `src/request/`          | Request bodies the API accepts (`RunRequest`)          |
 | `src/response/`         | Response bodies the API returns (`RunResult`, `RunFailure`, `RunTrace`, `WorkflowDefinition`, ...) |
 | `src/config/`           | The config format, and where it is read from: a YAML file or MongoDB (`source.rs`, `mongo.rs`) |
@@ -73,7 +74,7 @@ or set `WORKFLOW_CONFIG`. All settings are in [Running](#running).
 | `src/telemetry/`        | Logging and OpenTelemetry setup                        |
 | `config/workflows.yaml` | Sample workflows                                       |
 | `examples/custom_unit.rs` | A custom unit, run with `cargo run --example custom_unit` |
-| `tests/`                | Engine, HTTP, timeout, telemetry, reload, editing and MongoDB tests |
+| `tests/`                | Engine, HTTP API, timeout, telemetry, reload, editing, MongoDB and `http_request` tests |
 
 ## Concepts
 
@@ -318,6 +319,77 @@ working example, run `cargo run --example custom_unit`.
 | `set_values`     | `values: {..}`                  | writes into `data`, then follows `next`                   |
 | `respond`        | `body?`, `include_data?`        | outputs `body`, or `data` if there is no `body`            |
 | `end`            |                                 | ends with no output                                       |
+| `http_request`   | `url`, `method?`, `headers?`, `body?`, `timeout_ms?`, `retries?`, `save_as?` | calls another service; `ok` (2xx), `error`; see below |
+
+#### `http_request`: calling other services
+
+Sends an HTTP request, a JSON `POST` by default, and stores the answer for
+the next units.
+
+```yaml
+create_ticket:
+  type: http_request
+  params:
+    url: "https://tickets.example.com/orders/{{request.order_id}}"
+    method: POST                         # GET, POST, PUT, PATCH, DELETE
+    headers:
+      x-api-key: "{{env.WORKFLOW_SECRET_TICKETS_KEY}}"
+    body:
+      order: "{{request.order_id}}"
+      amount: "{{request.amount}}"       # stays a number
+      note: "order {{request.order_id}} is {{data.status}}"
+    timeout_ms: 5000                     # per attempt; default 10000
+    retries: 2                           # on connection errors and 5xx; default 0
+    retry_backoff_ms: 200                # doubles after each retry
+    save_as: ticket                      # default http_response
+  routes: { ok: respond, error: notify_ops }
+```
+
+**Placeholders** work in `url`, `headers` and `body`:
+
+| Placeholder                   | Value                                         |
+|-------------------------------|-----------------------------------------------|
+| `{{request.a.b}}`             | from the run's `request` (array items by index: `items.0`) |
+| `{{data.x}}`                  | from what earlier units stored in `data`      |
+| `{{workflow}}`                | the workflow's name                           |
+| `{{env.WORKFLOW_SECRET_X}}`   | an environment variable of the server         |
+
+A value that is exactly one placeholder keeps its type; inside longer text it
+is written as text. A placeholder that finds nothing fails the run before
+anything is sent, so a typo never sends `null`.
+
+Only environment variables named `WORKFLOW_SECRET_*` can be used. Workflows can
+be edited over the API, and this keeps them from sending the server's other
+settings (such as `MONGODB_URI`) anywhere. Put API keys in such variables,
+never in the workflow itself.
+
+**Result.** `data.<save_as>` is set in every case:
+
+```json
+{ "ok": true, "status": 201, "body": { "ticket": "T-42" }, "attempts": 1, "duration_ms": 41.3 }
+```
+
+`body` is the parsed JSON, or the text when the answer is not JSON. With no
+answer at all (cannot connect, timed out, too large) `status` is `null` and
+`error` says why. The unit then goes to `ok` for a 2xx status and to `error`
+otherwise, so a failure can be handled in the workflow. If the workflow has no
+`error` route, a failed call fails the run.
+
+**Limits and safety.**
+
+- Each attempt's timeout is cut to the time the workflow has left, so a slow
+  service cannot hold a run past its own `timeout_ms`.
+- Answers over 1 MB are treated as errors.
+- Set `HTTP_UNIT_ALLOWED_HOSTS` (e.g. `api.partner.com,*.internal.example.com`)
+  to limit which hosts workflows may call; redirects are checked too. A fixed
+  URL to another host is rejected when the config is loaded. Without it, any
+  host can be called; anyone who can edit workflows can then make the server
+  send requests, including to internal addresses.
+- The step log shows the method, host and path, but not the query string or
+  headers, which may carry secrets.
+- With OpenTelemetry on, the request carries a `traceparent` header, so the
+  called service's spans join the run's trace.
+- HTTPS uses the system's trusted certificates and honours `HTTPS_PROXY`.
 
 #### `validate`
 
@@ -371,6 +443,8 @@ cargo run -- --help
 | `ADMIN_TOKEN`        | (none)                  | Bearer token required to reload, save and delete workflows |
 | `BIND_ADDR`          | `0.0.0.0:8080`          | Address to listen on                            |
 | `RUST_LOG`           | `info`                  | Log level                                       |
+| `HTTP_UNIT_ALLOWED_HOSTS` | (any)               | Hosts `http_request` units may call, comma-separated; `*.example.com` for subdomains |
+| `WORKFLOW_SECRET_*`  | (none)                  | Values workflows can use as `{{env.WORKFLOW_SECRET_...}}`, e.g. API keys |
 | `CORS_ALLOW_ORIGINS` | (none)                  | Comma-separated origins allowed to call the API from a browser, or `*`. Needed when a UI such as [workflow-ui](https://github.com/sternho/workflow-ui) is served from another origin. |
 
 | Method | Path         | Body                                        |

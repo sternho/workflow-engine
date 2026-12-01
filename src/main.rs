@@ -29,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
         None | Some("serve") => serve().await,
         Some("import") => import(&args[1..]).await,
         Some("-h" | "--help" | "help") => {
-            println!("{USAGE}");
+            say(format_args!("{USAGE}"));
             Ok(())
         }
         Some(other) => anyhow::bail!("unknown command `{other}`\n\n{USAGE}"),
@@ -97,7 +97,7 @@ async fn import(args: &[String]) -> anyhow::Result<()> {
     let store = MongoConfigStore::connect(&uri, &database).await?;
     let report = store.import(&config, mode).await?;
 
-    println!("Imported {file} into {}:", store.describe());
+    say(format_args!("Imported {file} into {}:", store.describe()));
     for (label, names) in [
         ("added", &report.added),
         ("updated", &report.updated),
@@ -105,11 +105,20 @@ async fn import(args: &[String]) -> anyhow::Result<()> {
         ("removed", &report.removed),
     ] {
         if !names.is_empty() {
-            println!("  {label:<9} {}", names.join(", "));
+            say(format_args!("  {label:<9} {}", names.join(", ")));
         }
     }
-    println!("Running servers pick this up on POST /admin/reload.");
+    say(format_args!(
+        "Running servers pick this up on POST /admin/reload."
+    ));
     Ok(())
+}
+
+/// Prints a line, ignoring a closed stdout (e.g. `... | head -1`) instead of
+/// panicking like `println!` does.
+fn say(line: std::fmt::Arguments) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 /// Resolves on Ctrl-C or, on Unix, SIGTERM (what container runtimes send).

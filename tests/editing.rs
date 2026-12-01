@@ -79,6 +79,7 @@ async fn unit_types_are_listed_with_their_docs() {
         names,
         [
             "end",
+            "http_request",
             "require_fields",
             "respond",
             "set_values",
